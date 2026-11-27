@@ -73,6 +73,16 @@ Web Inspector support is enabled by default on macOS 13.3+ (`wkview-inspectable`
 
 File downloads are handled automatically via `WKDownloadDelegate` and saved into `wkview-download-directory` (default `"~/Downloads"`). Existing files are never overwritten; conflicting names are deduplicated as `name (1).ext`, `name (2).ext`, etc.
 
+### Cookie Profiles
+
+Each `wkview` buffer can use the default persistent store (`nil`), an ephemeral incognito store (`'ephemeral`), or an isolated named persistent store (any non-empty string, requires macOS 14.0+):
+
+- `wkview-default-profile` — default profile for `wkview-browse-url` and `wkview-browse-url-other-window`.
+- `M-x wkview-browse-url-ephemeral` — open a URL in a non-persistent incognito session (shown as `WKView[INC]` in the mode line).
+- `M-x wkview-browse-url-profile` — open a URL in a named persistent profile (shown as `WKView[<name>]` in the mode line).
+
+Buffer reuse only matches existing buffers with the same profile.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

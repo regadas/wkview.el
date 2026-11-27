@@ -2,6 +2,7 @@
 // One WKWebView per Emacs buffer, positioned via Emacs window pixel edges.
 
 #import <Cocoa/Cocoa.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <WebKit/WebKit.h>
 #import <emacs-module.h>
 #import <fcntl.h>
@@ -600,6 +601,25 @@ static emacs_value make_emacs_string(emacs_env *env, NSString *str) {
     return env->make_string(env, utf8, (ptrdiff_t)strlen(utf8));
 }
 
+static emacs_value signal_error(emacs_env *env, const char *msg) {
+    emacs_value str = env->make_string(env, msg, (ptrdiff_t)strlen(msg));
+    emacs_value data = env->funcall(env, env->intern(env, "list"), 1, &str);
+    env->non_local_exit_signal(env, env->intern(env, "error"), data);
+    return env->intern(env, "nil");
+}
+
+static NSUUID *uuid_for_profile_name(NSString *name) {
+    NSString *prefixed = [@"wkview-profile:" stringByAppendingString:name];
+    NSData *utf8 = [prefixed dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(utf8.bytes, (CC_LONG)utf8.length, digest);
+    uuid_t bytes;
+    memcpy(bytes, digest, sizeof(bytes));
+    bytes[6] = (unsigned char)((bytes[6] & 0x0F) | 0x50); // RFC-4122 version 5
+    bytes[8] = (unsigned char)((bytes[8] & 0x3F) | 0x80); // RFC-4122 variant
+    return [[NSUUID alloc] initWithUUIDBytes:bytes];
+}
+
 static WKViewSession *session_for_arg(emacs_env *env, emacs_value arg) {
     ensure_globals();
     int64_t sid = env->extract_integer(env, arg);
@@ -648,11 +668,33 @@ static emacs_value F_bind_frame(emacs_env *env, ptrdiff_t nargs, emacs_value *ar
 }
 
 static emacs_value F_create(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
-    (void)nargs; (void)args; (void)data;
+    (void)data;
     @autoreleasepool {
         ensure_globals();
+        WKWebsiteDataStore *store = nil;
+        if (nargs == 0 || !env->is_not_nil(env, args[0])) {
+            store = [WKWebsiteDataStore defaultDataStore];
+        } else if (env->eq(env, args[0], env->intern(env, "ephemeral"))) {
+            store = [WKWebsiteDataStore nonPersistentDataStore];
+        } else if (env->eq(env, env->type_of(env, args[0]), env->intern(env, "string"))) {
+            NSString *profile = copy_emacs_string(env, args[0]);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return || !profile) {
+                return env->intern(env, "nil");
+            }
+            if (profile.length == 0) {
+                return signal_error(env, "wkview: profile name must be non-empty");
+            }
+            if (@available(macOS 14.0, *)) {
+                store = [WKWebsiteDataStore dataStoreForIdentifier:uuid_for_profile_name(profile)];
+            } else {
+                return signal_error(env, "wkview: named profiles require macOS 14.0 or later");
+            }
+        } else {
+            return signal_error(env, "wkview: profile must be nil, 'ephemeral, or a non-empty string");
+        }
+
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-        cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+        cfg.websiteDataStore = store;
         cfg.preferences.elementFullscreenEnabled = YES;
 
         WKViewContainerView *container = [[WKViewContainerView alloc] initWithFrame:NSZeroRect];
@@ -1040,7 +1082,7 @@ int emacs_module_init(struct emacs_runtime *runtime) {
 
     defun(env, "wkview--set-notify-process", 1, 1, F_set_notify_process);
     defun(env, "wkview--bind-frame", 1, 1, F_bind_frame);
-    defun(env, "wkview--create", 0, 0, F_create);
+    defun(env, "wkview--create", 0, 1, F_create);
     defun(env, "wkview--destroy", 1, 1, F_destroy);
     defun(env, "wkview--load-url", 2, 2, F_load_url);
     defun(env, "wkview--place", 6, 6, F_place);

@@ -57,6 +57,15 @@ Requires macOS 13.3+."
   "Directory where WebKit downloads are saved."
   :type 'directory)
 
+(defcustom wkview-default-profile nil
+  "Default cookie/storage profile for new WebKit sessions.
+Value may be nil (default persistent store), the symbol `ephemeral'
+(incognito, non-persistent), or a non-empty string naming a persistent
+profile (requires macOS 14.0+)."
+  :type '(choice (const :tag "Default" nil)
+                 (const :tag "Ephemeral (incognito)" ephemeral)
+                 (string :tag "Named profile")))
+
 (defvar wkview--module-dir
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory containing `wkview-module.dylib'.")
@@ -82,6 +91,7 @@ Requires macOS 13.3+."
 (defvar-local wkview--focused nil)
 (defvar-local wkview--inspectable nil)
 (defvar-local wkview--last-search nil)
+(defvar-local wkview--profile nil)
 
 (declare-function wkview--set-notify-process "wkview-module")
 (declare-function wkview--bind-frame "wkview-module")
@@ -367,6 +377,12 @@ BUFFER, avoiding flicker on splits."
 (defun wkview--mode-line ()
   "Compact mode-line status string."
   (concat "WKView"
+          (cond
+           ((eq wkview--profile 'ephemeral) "[INC]")
+           ((and (stringp wkview--profile)
+                 (not (string-empty-p wkview--profile)))
+            (format "[%s]" wkview--profile))
+           (t ""))
           (if wkview--focused "[WEB]" "")
           (if wkview--loading "..." "")))
 
@@ -655,29 +671,40 @@ Empty input clears the active search highlight."
          (and (derived-mode-p 'wkview-mode)
               wkview--session-id))))
 
-(defun wkview--latest-buffer ()
-  "Return the most recently used live `wkview-mode' buffer, or nil."
-  (cl-find-if #'wkview--live-buffer-p (buffer-list)))
+(defun wkview--buffer-matches-profile-p (buf profile)
+  "Return non-nil if BUF is a live `wkview-mode' buffer using PROFILE."
+  (and (wkview--live-buffer-p buf)
+       (equal (buffer-local-value 'wkview--profile buf) profile)))
 
-(defun wkview--open-buffer (url new-session)
-  "Create or reuse a `wkview-mode' buffer and start loading URL.
-When NEW-SESSION is nil, reuse the most recent live `wkview-mode' buffer.
-When NEW-SESSION is a buffer, reuse it if live, otherwise create a new one.
+(defun wkview--latest-buffer (&optional profile)
+  "Return the latest live `wkview-mode' buffer matching PROFILE, or nil."
+  (cl-find-if (lambda (buf)
+                (wkview--buffer-matches-profile-p buf profile))
+              (buffer-list)))
+
+(defun wkview--open-buffer (url new-session &optional profile)
+  "Create or reuse a `wkview-mode' buffer for PROFILE and start loading URL.
+When NEW-SESSION is nil, reuse the most recent live `wkview-mode' buffer
+whose `wkview--profile' equals PROFILE.
+When NEW-SESSION is a buffer, reuse it if live and its `wkview--profile'
+equals PROFILE, otherwise create a new buffer.
 Any other non-nil value creates a new buffer."
   (wkview--ensure-module)
   (let* ((norm (wkview--normalize-url url))
          (reuse (cond
                  ((bufferp new-session)
-                  (and (wkview--live-buffer-p new-session) new-session))
+                  (and (wkview--buffer-matches-profile-p new-session profile)
+                       new-session))
                  ((not new-session)
-                  (wkview--latest-buffer))))
+                  (wkview--latest-buffer profile))))
          (buf (or reuse (generate-new-buffer (format "*wkview: %s*" norm)))))
     (with-current-buffer buf
       (unless (derived-mode-p 'wkview-mode)
         (wkview-mode))
       (unless wkview--session-id
-        (let ((sid (wkview--create)))
+        (let ((sid (wkview--create profile)))
           (setq wkview--session-id sid
+                wkview--profile profile
                 wkview--inspectable (and wkview-inspectable t))
           (wkview--set-inspectable sid wkview--inspectable)
           (puthash sid buf wkview--sessions)))
@@ -688,15 +715,17 @@ Any other non-nil value creates a new buffer."
 ;;;###autoload
 (defun wkview-browse-url (url &optional new-session)
   "Open URL in a native macOS WKWebView buffer in the current window.
-When NEW-SESSION is nil, reuse the most recent `wkview-mode' buffer.
-When NEW-SESSION is a buffer, reuse that buffer if live (or create a new
-one).  Any other non-nil value (controlled interactively by
-`browse-url-new-window-flag' and prefix arg) creates a new buffer."
+When NEW-SESSION is nil, reuse the most recent `wkview-mode' buffer
+matching `wkview-default-profile'.
+When NEW-SESSION is a buffer, reuse that buffer if live and matching
+`wkview-default-profile' (or create a new one).  Any other non-nil value
+\(controlled interactively by `browse-url-new-window-flag' and prefix arg)
+creates a new buffer."
   (interactive
    (progn
      (require 'browse-url)
      (browse-url-interactive-arg "wkview URL: ")))
-  (let ((buf (wkview--open-buffer url new-session)))
+  (let ((buf (wkview--open-buffer url new-session wkview-default-profile)))
     (switch-to-buffer buf)
     (wkview--sync-all)
     buf))
@@ -709,13 +738,51 @@ NEW-SESSION has the same meaning as in `wkview-browse-url'."
    (progn
      (require 'browse-url)
      (browse-url-interactive-arg "wkview URL (other window): ")))
-  (let ((buf (wkview--open-buffer url new-session)))
+  (let ((buf (wkview--open-buffer url new-session wkview-default-profile)))
     (pop-to-buffer buf)
+    (wkview--sync-all)
+    buf))
+
+;;;###autoload
+(defun wkview-browse-url-ephemeral (url &optional new-session)
+  "Open URL in an ephemeral (incognito) WKWebView buffer.
+NEW-SESSION has the same meaning as in `wkview-browse-url'."
+  (interactive
+   (progn
+     (require 'browse-url)
+     (browse-url-interactive-arg "wkview ephemeral URL: ")))
+  (let ((buf (wkview--open-buffer url new-session 'ephemeral)))
+    (switch-to-buffer buf)
+    (wkview--sync-all)
+    buf))
+
+;;;###autoload
+(defun wkview-browse-url-profile (url profile &optional new-session)
+  "Open URL in a WKWebView buffer using cookie PROFILE.
+PROFILE may be a non-empty string (requires macOS 14.0+), the symbol
+`ephemeral', or nil for the default profile.
+NEW-SESSION has the same meaning as in `wkview-browse-url'."
+  (interactive
+   (progn
+     (require 'browse-url)
+     (let* ((args (browse-url-interactive-arg "wkview URL: "))
+            (prof (string-trim (read-string "Profile (blank for default): "))))
+       (list (car args)
+             (unless (string-empty-p prof) prof)
+             (cadr args)))))
+  (let* ((norm-prof (cond
+                     ((null profile) nil)
+                     ((eq profile 'ephemeral) 'ephemeral)
+                     ((and (stringp profile) (not (string-empty-p profile))) profile)
+                     (t (user-error "Invalid wkview profile: %S" profile))))
+         (buf (wkview--open-buffer url new-session norm-prof)))
+    (switch-to-buffer buf)
     (wkview--sync-all)
     buf))
 
 (put 'wkview-browse-url 'browse-url-browser-kind 'internal)
 (put 'wkview-browse-url-other-window 'browse-url-browser-kind 'internal)
+(put 'wkview-browse-url-ephemeral 'browse-url-browser-kind 'internal)
 (put 'wkview-browse-url-external 'browse-url-browser-kind 'external)
 
 (provide 'wkview)
