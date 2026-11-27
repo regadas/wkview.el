@@ -213,7 +213,11 @@ Call `wkview-reload-content-config' after changing this variable."
 (defun wkview--on-download-dir-change (_symbol newval operation where)
   "Sync `wkview-download-directory' to the native module when set."
   (when (and (memq operation '(set let unlet)) (null where))
-    (wkview--sync-download-dir-value newval)))
+    (if (and (eq operation 'unlet)
+             (stringp newval)
+             (file-remote-p newval))
+        (wkview--sync-download-dir-value nil)
+      (wkview--sync-download-dir-value newval))))
 
 (add-variable-watcher 'wkview-download-directory #'wkview--on-download-dir-change)
 
@@ -243,7 +247,7 @@ Call `wkview-reload-content-config' after changing this variable."
                                     (file-readable-p expanded)))))
               (source (cond
                        (readable
-                        (wkview--read-file-string expanded))
+                        (wkview--read-file-string item))
                        ((and single-line (string-match-p "\\.js\\'" item))
                         (wkview--read-file-string item))
                        (t item))))
@@ -278,9 +282,9 @@ Call `wkview-reload-content-config' after changing this variable."
                                   (file-readable-p expanded))))))
        (cond
         ((and single-line (string-match-p "\\.css\\'" item))
-         (wkview--read-file-string expanded))
+         (wkview--read-file-string item))
         (readable
-         (wkview--read-file-string expanded))
+         (wkview--read-file-string item))
         (t item))))
    sheets))
 
@@ -323,9 +327,7 @@ Call `wkview-reload-content-config' after changing this variable."
         nil)
        ((string-prefix-p "[" trimmed) trimmed)
        (t
-        (let ((content (string-trim
-                        (wkview--read-file-string
-                         (wkview--expand-local-file-name trimmed)))))
+        (let ((content (string-trim (wkview--read-file-string trimmed))))
           (unless (or (string-empty-p content)
                       (string-match-p "\\`\\[[ \t\r\n]*\\]\\'" content))
             content))))))

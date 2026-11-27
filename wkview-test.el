@@ -245,7 +245,27 @@
           (should (equal (nreverse calls)
                          (list (wkview--expand-local-file-name "/tmp/a")
                                (wkview--expand-local-file-name "/tmp/b")
-                               (wkview--expand-local-file-name outer)))))))))
+                               (wkview--expand-local-file-name outer)))))))
+    ;; Unwinding back to a pre-existing remote value must not error or block restore.
+    (let ((calls nil))
+      (cl-letf (((symbol-function 'featurep)
+                 (lambda (feat &optional _sub) (eq feat 'wkview-module)))
+                ((symbol-function 'wkview--set-download-dir)
+                 (lambda (dir) (push dir calls) t)))
+        (let ((orig wkview-download-directory))
+          (unwind-protect
+              (progn
+                (remove-variable-watcher 'wkview-download-directory #'wkview--on-download-dir-change)
+                (setq wkview-download-directory "/ssh:host:/tmp/dl")
+                (add-variable-watcher 'wkview-download-directory #'wkview--on-download-dir-change)
+                (let ((wkview-download-directory "/tmp/local"))
+                  (should (equal wkview-download-directory "/tmp/local")))
+                (should (equal wkview-download-directory "/ssh:host:/tmp/dl"))
+                (should (equal (nreverse calls)
+                               (list (wkview--expand-local-file-name "/tmp/local") nil))))
+            (remove-variable-watcher 'wkview-download-directory #'wkview--on-download-dir-change)
+            (setq wkview-download-directory orig)
+            (add-variable-watcher 'wkview-download-directory #'wkview--on-download-dir-change)))))))
 
 (ert-deftest wkview-test-tramp-inline-probe-and-explicit-remote-error ()
   (wkview-test--with-mock-env
@@ -264,7 +284,24 @@
     (should-error (wkview--sync-download-dir-value "/ssh:host:/tmp/dl")
                   :type 'user-error)
     (should-error (wkview--read-file-string "/ssh:host:/tmp/dl")
-                  :type 'user-error)))
+                  :type 'user-error)
+    ;; Remote paths with /../ or // must not canonicalize to a local file before file-remote-p.
+    (let* ((tmp-dir (make-temp-file "wkview-remote-canon-" t))
+           (rules-file (expand-file-name "rules.json" tmp-dir))
+           (css-file (expand-file-name "style.css" tmp-dir))
+           (js-file (expand-file-name "script.js" tmp-dir)))
+      (unwind-protect
+          (progn
+            (with-temp-file rules-file (insert "[{\"trigger\":{\"url-filter\":\"x\"},\"action\":{\"type\":\"block\"}}]"))
+            (with-temp-file css-file (insert "body { color: red; }"))
+            (with-temp-file js-file (insert "console.log(1);"))
+            (should-error (wkview--resolve-content-rules (concat "/ssh:host:/" rules-file))
+                          :type 'user-error)
+            (should-error (wkview--resolve-user-stylesheets (list (concat "/ssh:host:/" css-file)))
+                          :type 'user-error)
+            (should-error (wkview--resolve-user-scripts (list (concat "/ssh:host:/" js-file)))
+                          :type 'user-error))
+        (delete-directory tmp-dir t)))))
 
 (ert-deftest wkview-test-tramp-default-dir-and-directory-collision ()
   (wkview-test--with-mock-env
