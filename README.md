@@ -69,6 +69,10 @@ While focused in the page, standard macOS `Cmd` shortcuts (`c`, `v`, `x`, `a`, `
 
 Web Inspector support is enabled by default on macOS 13.3+ (`wkview-inspectable` is `t`), allowing Safari's Develop menu to inspect `wkview` sessions. Toggle it per buffer with `M-x wkview-toggle-inspectable`.
 
+### Downloads
+
+File downloads are handled automatically via `WKDownloadDelegate` and saved into `wkview-download-directory` (default `"~/Downloads"`). Existing files are never overwritten; conflicting names are deduplicated as `name (1).ext`, `name (2).ext`, etc.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

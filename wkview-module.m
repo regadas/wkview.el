@@ -22,7 +22,7 @@ int plugin_is_GPL_compatible;
 - (void)noResponderFor:(SEL)eventSelector { (void)eventSelector; }
 @end
 
-@interface WKViewSession : NSObject <WKNavigationDelegate, WKUIDelegate>
+@interface WKViewSession : NSObject <WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate>
 @property (nonatomic, assign) int64_t sessionId;
 @property (nonatomic, strong) WKViewContainerView *container;
 @property (nonatomic, strong) WKWebView *webView;
@@ -30,12 +30,17 @@ int plugin_is_GPL_compatible;
 @property (nonatomic, assign) BOOL observing;
 @property (nonatomic, assign) BOOL destroyed;
 @property (nonatomic, assign) NSTimeInterval lastCrashReload;
+@property (nonatomic, strong) NSMutableSet *activeDownloads;
+@property (nonatomic, strong) NSMapTable *downloadPaths;
+- (void)cancelActiveDownloads;
 @end
 
 static NSMutableDictionary<NSNumber *, WKViewSession *> *g_sessions = nil;
 static NSMapTable<NSWindow *, NSResponder *> *g_emacsResponders = nil;
 static NSHashTable<NSEvent *> *g_deliveredKeys = nil;
 static NSMutableArray<NSDictionary *> *g_pendingEvents = nil;
+static NSMutableSet<NSString *> *g_reservedDownloadPaths = nil;
+static NSString *g_downloadDir = nil;
 static id g_eventMonitor = nil;
 static int64_t g_nextSessionId = 1;
 static int g_notifyFd = -1;
@@ -64,12 +69,100 @@ static void ensure_globals(void) {
     if (!g_pendingEvents) {
         g_pendingEvents = [NSMutableArray array];
     }
+    if (!g_reservedDownloadPaths) {
+        g_reservedDownloadPaths = [NSMutableSet set];
+    }
 }
 
 static void enqueue_event(NSDictionary *event) {
     ensure_globals();
     @synchronized(g_pendingEvents) {
         [g_pendingEvents addObject:event];
+    }
+}
+
+static NSString *resolve_download_dir(void) {
+    if (g_downloadDir.length > 0) {
+        return g_downloadDir;
+    }
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+}
+
+static NSString *sanitize_download_filename(NSString *suggested) {
+    if (!suggested || suggested.length == 0) {
+        return @"download";
+    }
+    NSCharacterSet *ctrl = [NSCharacterSet controlCharacterSet];
+    NSString *clean = [[suggested componentsSeparatedByCharactersInSet:ctrl] componentsJoinedByString:@""];
+    NSCharacterSet *seps = [NSCharacterSet characterSetWithCharactersInString:@"/\\"];
+    NSArray<NSString *> *parts = [clean componentsSeparatedByCharactersInSet:seps];
+    NSString *name = @"";
+    for (NSInteger i = (NSInteger)parts.count - 1; i >= 0; i--) {
+        NSString *part = parts[(NSUInteger)i];
+        if (part.length > 0) {
+            name = part;
+            break;
+        }
+    }
+    name = [name stringByReplacingOccurrencesOfString:@":" withString:@"_"];
+    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([name hasPrefix:@"."]) {
+        name = [name substringFromIndex:1];
+    }
+    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (name.length == 0 || [name isEqualToString:@"."] || [name isEqualToString:@".."]) {
+        return @"download";
+    }
+    return name;
+}
+
+static NSString *reserve_unique_download_path(NSString *dir, NSString *suggested, NSError **outError) {
+    ensure_globals();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *stdDir = [[dir stringByExpandingTildeInPath] stringByStandardizingPath];
+    if (![fm createDirectoryAtPath:stdDir withIntermediateDirectories:YES attributes:nil error:outError]) {
+        return nil;
+    }
+    NSString *base = sanitize_download_filename(suggested);
+    NSString *ext = [base pathExtension];
+    NSString *stem = [base stringByDeletingPathExtension];
+    if (stem.length == 0) {
+        stem = @"download";
+    }
+    @synchronized(g_reservedDownloadPaths) {
+        for (int i = 0; i < 10000; i++) {
+            NSString *candidate;
+            if (i == 0) {
+                candidate = base;
+            } else if (ext.length > 0) {
+                candidate = [NSString stringWithFormat:@"%@ (%d).%@", stem, i, ext];
+            } else {
+                candidate = [NSString stringWithFormat:@"%@ (%d)", stem, i];
+            }
+            NSString *path = [stdDir stringByAppendingPathComponent:candidate];
+            NSString *parent = [[path stringByDeletingLastPathComponent] stringByStandardizingPath];
+            if (![parent isEqualToString:stdDir]) {
+                continue;
+            }
+            if (![fm fileExistsAtPath:path] && ![g_reservedDownloadPaths containsObject:path]) {
+                [g_reservedDownloadPaths addObject:path];
+                return path;
+            }
+        }
+        NSString *uid = [[NSUUID UUID] UUIDString];
+        NSString *fallback = ext.length > 0
+            ? [NSString stringWithFormat:@"%@-%@.%@", stem, uid, ext]
+            : [NSString stringWithFormat:@"%@-%@", stem, uid];
+        NSString *path = [stdDir stringByAppendingPathComponent:fallback];
+        [g_reservedDownloadPaths addObject:path];
+        return path;
+    }
+}
+
+static void release_reserved_download_path(NSString *path) {
+    if (!path || !g_reservedDownloadPaths) return;
+    @synchronized(g_reservedDownloadPaths) {
+        [g_reservedDownloadPaths removeObject:path];
     }
 }
 
@@ -274,6 +367,15 @@ static void maybe_remove_event_monitor(void) {
 
 @implementation WKViewSession
 
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _activeDownloads = [NSMutableSet set];
+        _downloadPaths = [NSMapTable strongToStrongObjectsMapTable];
+    }
+    return self;
+}
+
 - (void)startObserving {
     if (self.observing || !self.webView) return;
     [self.webView addObserver:self forKeyPath:@"title" options:0 context:NULL];
@@ -290,7 +392,22 @@ static void maybe_remove_event_monitor(void) {
     self.observing = NO;
 }
 
+- (void)cancelActiveDownloads {
+    if (@available(macOS 11.3, *)) {
+        for (WKDownload *dl in [self.activeDownloads copy]) {
+            dl.delegate = nil;
+            [dl cancel:nil];
+        }
+    }
+    for (NSString *path in [self.downloadPaths objectEnumerator]) {
+        release_reserved_download_path(path);
+    }
+    [self.activeDownloads removeAllObjects];
+    [self.downloadPaths removeAllObjects];
+}
+
 - (void)dealloc {
+    [self cancelActiveDownloads];
     [self stopObserving];
 }
 
@@ -331,6 +448,129 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
         [webView loadRequest:navigationAction.request];
     }
     return nil;
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    if (@available(macOS 11.3, *)) {
+        if (navigationAction.shouldPerformDownload) {
+            decisionHandler(WKNavigationActionPolicyDownload);
+            return;
+        }
+    }
+    decisionHandler(WKNavigationActionPolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    (void)webView;
+    if (!navigationResponse.canShowMIMEType) {
+        if (@available(macOS 11.3, *)) {
+            decisionHandler(WKNavigationResponsePolicyDownload);
+            return;
+        }
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
+}
+
+- (void)attachDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+    if (self.destroyed) {
+        [download cancel:nil];
+        return;
+    }
+    [self.activeDownloads addObject:download];
+    download.delegate = self;
+}
+
+- (void)webView:(WKWebView *)webView
+navigationAction:(WKNavigationAction *)navigationAction
+didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+    (void)webView; (void)navigationAction;
+    [self attachDownload:download];
+}
+
+- (void)webView:(WKWebView *)webView
+navigationResponse:(WKNavigationResponse *)navigationResponse
+didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+    (void)webView; (void)navigationResponse;
+    [self attachDownload:download];
+}
+
+- (void)download:(WKDownload *)download
+decideDestinationUsingResponse:(NSURLResponse *)response
+suggestedFilename:(NSString *)suggestedFilename
+completionHandler:(void (^)(NSURL * _Nullable destination))completionHandler API_AVAILABLE(macos(11.3)) {
+    (void)response;
+    if (self.destroyed) {
+        completionHandler(nil);
+        return;
+    }
+    NSError *err = nil;
+    NSString *destPath = reserve_unique_download_path(resolve_download_dir(), suggestedFilename, &err);
+    if (!destPath) {
+        [self.activeDownloads removeObject:download];
+        download.delegate = nil;
+        enqueue_event(@{
+            @"kind": @"download",
+            @"sid": @(self.sessionId),
+            @"state": @"failed",
+            @"path": sanitize_download_filename(suggestedFilename),
+            @"error": err.localizedDescription ?: @"Cannot create download directory",
+        });
+        notify_emacs("download", self.sessionId);
+        completionHandler(nil);
+        return;
+    }
+    [self.downloadPaths setObject:destPath forKey:download];
+    enqueue_event(@{
+        @"kind": @"download",
+        @"sid": @(self.sessionId),
+        @"state": @"started",
+        @"path": destPath,
+    });
+    notify_emacs("download", self.sessionId);
+    completionHandler([NSURL fileURLWithPath:destPath]);
+}
+
+- (void)downloadDidFinish:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+    NSString *destPath = [self.downloadPaths objectForKey:download];
+    [self.downloadPaths removeObjectForKey:download];
+    [self.activeDownloads removeObject:download];
+    download.delegate = nil;
+    release_reserved_download_path(destPath);
+    if (!self.destroyed) {
+        enqueue_event(@{
+            @"kind": @"download",
+            @"sid": @(self.sessionId),
+            @"state": @"finished",
+            @"path": destPath ?: @"",
+        });
+        notify_emacs("download", self.sessionId);
+    }
+}
+
+- (void)download:(WKDownload *)download
+didFailWithError:(NSError *)error
+      resumeData:(NSData *)resumeData API_AVAILABLE(macos(11.3)) {
+    (void)resumeData;
+    NSString *destPath = [self.downloadPaths objectForKey:download];
+    [self.downloadPaths removeObjectForKey:download];
+    [self.activeDownloads removeObject:download];
+    download.delegate = nil;
+    release_reserved_download_path(destPath);
+    if (!self.destroyed) {
+        enqueue_event(@{
+            @"kind": @"download",
+            @"sid": @(self.sessionId),
+            @"state": @"failed",
+            @"path": destPath ?: @"",
+            @"error": error.localizedDescription ?: @"Download failed",
+        });
+        notify_emacs("download", self.sessionId);
+    }
 }
 
 @end
@@ -444,6 +684,7 @@ static emacs_value F_destroy(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
         if (!session) return env->intern(env, "nil");
         session.destroyed = YES;
         blur_session(session);
+        [session cancelActiveDownloads];
         [session stopObserving];
         session.webView.navigationDelegate = nil;
         session.webView.UIDelegate = nil;
@@ -699,6 +940,23 @@ static emacs_value F_find_clear(emacs_env *env, ptrdiff_t nargs, emacs_value *ar
     }
 }
 
+static emacs_value F_set_download_dir(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        ensure_globals();
+        if (!env->is_not_nil(env, args[0])) {
+            g_downloadDir = nil;
+            return env->intern(env, "t");
+        }
+        NSString *dir = copy_emacs_string(env, args[0]);
+        if (env->non_local_exit_check(env) != emacs_funcall_exit_return || !dir) {
+            return env->intern(env, "nil");
+        }
+        g_downloadDir = [dir stringByExpandingTildeInPath];
+        return env->intern(env, "t");
+    }
+}
+
 static emacs_value F_drain_events(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
     (void)nargs; (void)args; (void)data;
     @autoreleasepool {
@@ -729,6 +987,19 @@ static emacs_value F_drain_events(emacs_env *env, ptrdiff_t nargs, emacs_value *
                     make_emacs_string(env, query),
                 };
                 entry = env->funcall(env, Qlist, 4, items);
+            } else if ([kind isEqualToString:@"download"]) {
+                int64_t sid = [ev[@"sid"] longLongValue];
+                NSString *state = ev[@"state"] ?: @"failed";
+                NSString *path = ev[@"path"] ?: @"";
+                NSString *err = ev[@"error"];
+                emacs_value items[5] = {
+                    env->intern(env, "download"),
+                    env->make_integer(env, sid),
+                    env->intern(env, [state UTF8String]),
+                    make_emacs_string(env, path),
+                    err ? make_emacs_string(env, err) : env->intern(env, "nil"),
+                };
+                entry = env->funcall(env, Qlist, 5, items);
             } else {
                 continue;
             }
@@ -785,6 +1056,7 @@ int emacs_module_init(struct emacs_runtime *runtime) {
     defun(env, "wkview--set-inspectable", 2, 2, F_set_inspectable);
     defun(env, "wkview--find", 2, 5, F_find);
     defun(env, "wkview--find-clear", 1, 1, F_find_clear);
+    defun(env, "wkview--set-download-dir", 1, 1, F_set_download_dir);
     defun(env, "wkview--drain-events", 0, 0, F_drain_events);
     defun(env, "wkview--info", 1, 1, F_info);
 

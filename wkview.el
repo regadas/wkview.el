@@ -53,6 +53,10 @@
 Requires macOS 13.3+."
   :type 'boolean)
 
+(defcustom wkview-download-directory "~/Downloads"
+  "Directory where WebKit downloads are saved."
+  :type 'directory)
+
 (defvar wkview--module-dir
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory containing `wkview-module.dylib'.")
@@ -97,6 +101,7 @@ Requires macOS 13.3+."
 (declare-function wkview--set-inspectable "wkview-module")
 (declare-function wkview--find "wkview-module")
 (declare-function wkview--find-clear "wkview-module")
+(declare-function wkview--set-download-dir "wkview-module")
 (declare-function wkview--drain-events "wkview-module")
 (declare-function wkview--info "wkview-module")
 (declare-function evil-set-initial-state "evil")
@@ -140,6 +145,15 @@ Requires macOS 13.3+."
         (user-error "wkview: failed to compile module (exit %s); see *wkview-compile*"
                     status)))))
 
+(defun wkview--sync-download-dir ()
+  "Push `wkview-download-directory' to the native module."
+  (when (and (featurep 'wkview-module)
+             (fboundp 'wkview--set-download-dir))
+    (wkview--set-download-dir
+     (when (and (stringp wkview-download-directory)
+                (not (string-empty-p wkview-download-directory)))
+       (expand-file-name wkview-download-directory)))))
+
 (defun wkview--ensure-module ()
   "Load `wkview-module.dylib' and initialize event notifications."
   (unless (featurep 'wkview-module)
@@ -159,7 +173,8 @@ Requires macOS 13.3+."
                     dylib wkview--module-dir))
       (module-load dylib)))
   (wkview--ensure-event-pipe)
-  (wkview--install-hooks))
+  (wkview--install-hooks)
+  (wkview--sync-download-dir))
 
 (defun wkview--ensure-event-pipe ()
   "Ensure the pipe process for native WebKit -> Emacs notifications is live."
@@ -287,7 +302,19 @@ BUFFER, avoiding flicker on splits."
   (pcase event
     (`(find ,_sid ,found ,query)
      (unless found
-       (message "wkview: no match for %S" query)))))
+       (message "wkview: no match for %S" query)))
+    (`(download ,_sid ,state ,path ,err)
+     (let ((name (if (and (stringp path) (not (string-empty-p path)))
+                     (file-name-nondirectory path)
+                   "download")))
+       (pcase state
+         ('started
+          (message "wkview: downloading %s..." name))
+         ('finished
+          (message "wkview: downloaded %s" (or path name)))
+         ('failed
+          (message "wkview: download failed (%s): %s"
+                   name (or err "unknown error"))))))))
 
 (defun wkview--drain-pending-events ()
   "Drain and dispatch all queued native events."
@@ -301,7 +328,7 @@ BUFFER, avoiding flicker on splits."
     (let* ((kind (match-string 1 line))
            (sid (string-to-number (match-string 2 line)))
            (buf (gethash sid wkview--sessions)))
-      (if (equal kind "find")
+      (if (member kind '("find" "download"))
           (wkview--drain-pending-events)
         (when (buffer-live-p buf)
           (pcase kind
