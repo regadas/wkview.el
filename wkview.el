@@ -66,6 +66,30 @@ profile (requires macOS 14.0+)."
                  (const :tag "Ephemeral (incognito)" ephemeral)
                  (string :tag "Named profile")))
 
+(defcustom wkview-user-scripts nil
+  "User scripts injected into every WebKit session.
+Each element is either a string (path to a readable JS file or inline
+JavaScript) or a plist with keys `:source', `:file', `:at'
+\(`document-start' or `document-end', default `document-end'), and
+`:all-frames' (non-nil to inject into subframes as well).
+Call `wkview-reload-content-config' after changing this variable."
+  :type '(repeat (choice string (plist :key-type symbol :value-type sexp))))
+
+(defcustom wkview-user-stylesheets nil
+  "Custom CSS stylesheets injected into every WebKit session.
+Each element is either a `.css' file path or a raw CSS string.
+Call `wkview-reload-content-config' after changing this variable."
+  :type '(repeat string))
+
+(defcustom wkview-content-block-rules nil
+  "WebKit Content Blocker JSON rules applied to every WebKit session.
+May be nil, a JSON file path, a raw JSON array string, a vector of rule
+alists, or a list of such sources merged into one JSON rule array.
+Call `wkview-reload-content-config' after changing this variable."
+  :type '(choice (const :tag "None" nil)
+                 string
+                 (repeat sexp)))
+
 (defvar wkview--module-dir
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory containing `wkview-module.dylib'.")
@@ -81,6 +105,7 @@ profile (requires macOS 14.0+)."
 (defvar wkview--event-pending "")
 (defvar wkview--syncing nil)
 (defvar wkview--hooks-installed nil)
+(defvar wkview--content-config-applied nil)
 
 (defvar-local wkview--session-id nil)
 (defvar-local wkview--window nil)
@@ -112,6 +137,9 @@ profile (requires macOS 14.0+)."
 (declare-function wkview--find "wkview-module")
 (declare-function wkview--find-clear "wkview-module")
 (declare-function wkview--set-download-dir "wkview-module")
+(declare-function wkview--set-user-scripts "wkview-module")
+(declare-function wkview--set-user-stylesheets "wkview-module")
+(declare-function wkview--set-content-rules "wkview-module")
 (declare-function wkview--drain-events "wkview-module")
 (declare-function wkview--info "wkview-module")
 (declare-function evil-set-initial-state "evil")
@@ -164,6 +192,134 @@ profile (requires macOS 14.0+)."
                 (not (string-empty-p wkview-download-directory)))
        (expand-file-name wkview-download-directory)))))
 
+(defun wkview--read-file-string (path)
+  "Read UTF-8 contents of file at PATH or signal `user-error'."
+  (let ((expanded (expand-file-name path)))
+    (unless (file-readable-p expanded)
+      (user-error "wkview: cannot read file %s" expanded))
+    (with-temp-buffer
+      (insert-file-contents expanded)
+      (buffer-string))))
+
+(defun wkview--resolve-user-scripts (scripts)
+  "Normalize SCRIPTS into native `(source injection-time main-frame-only)' tuples."
+  (mapcar
+   (lambda (item)
+     (cond
+      ((stringp item)
+       (let* ((single-line (not (string-match-p "\n" item)))
+              (expanded (and single-line (expand-file-name item)))
+              (source (cond
+                       ((and single-line (file-readable-p expanded))
+                        (wkview--read-file-string expanded))
+                       ((and single-line (string-match-p "\\.js\\'" item))
+                        (user-error "wkview: cannot read script file %s" expanded))
+                       (t item))))
+         (list source 'document-end t)))
+      ((and (listp item) (keywordp (car item)))
+       (let* ((file (plist-get item :file))
+              (src (plist-get item :source))
+              (at (or (plist-get item :at) 'document-end))
+              (all-frames (plist-get item :all-frames))
+              (source (cond
+                       (file (wkview--read-file-string file))
+                       ((stringp src) src)
+                       (t (user-error "wkview: user script plist needs :source or :file")))))
+         (unless (memq at '(document-start document-end))
+           (user-error "wkview: invalid script :at value %S" at))
+         (list source at (not all-frames))))
+      (t
+       (user-error "wkview: invalid user script entry %S" item))))
+   scripts))
+
+(defun wkview--resolve-user-stylesheets (sheets)
+  "Normalize SHEETS into a list of raw CSS strings."
+  (mapcar
+   (lambda (item)
+     (unless (stringp item)
+       (user-error "wkview: invalid stylesheet entry %S" item))
+     (let* ((single-line (not (string-match-p "\n" item)))
+            (expanded (and single-line (expand-file-name item))))
+       (cond
+        ((and single-line (string-match-p "\\.css\\'" item))
+         (wkview--read-file-string expanded))
+        ((and single-line (file-readable-p expanded))
+         (wkview--read-file-string expanded))
+        (t item))))
+   sheets))
+
+(defun wkview--parse-rule-array (item)
+  "Parse one content-blocker rule source ITEM into a list of rule objects."
+  (cond
+   ((null item) nil)
+   ((vectorp item) (append item nil))
+   ((stringp item)
+    (let ((trimmed (string-trim item)))
+      (if (string-empty-p trimmed)
+          nil
+        (let* ((raw (if (string-prefix-p "[" trimmed)
+                        trimmed
+                      (wkview--read-file-string trimmed)))
+               (parsed (condition-case err
+                           (json-parse-string raw
+                                              :object-type 'alist
+                                              :array-type 'array
+                                              :null-object :null
+                                              :false-object :false)
+                         (error
+                          (user-error "wkview: invalid content-block JSON: %s"
+                                      (error-message-string err))))))
+          (unless (vectorp parsed)
+            (user-error "wkview: content-block rules must be a JSON array"))
+          (append parsed nil)))))
+   (t
+    (user-error "wkview: invalid content-block rules entry %S" item))))
+
+(defun wkview--resolve-content-rules (rules)
+  "Resolve RULES into a single JSON array string, or nil."
+  (cond
+   ((null rules) nil)
+   ((stringp rules)
+    (let ((trimmed (string-trim rules)))
+      (cond
+       ((string-empty-p trimmed) nil)
+       ((string-prefix-p "[" trimmed) trimmed)
+       (t
+        (let ((content (string-trim (wkview--read-file-string trimmed))))
+          (unless (string-empty-p content) content))))))
+   ((vectorp rules)
+    (when (> (length rules) 0)
+      (json-serialize rules :null-object :null :false-object :false)))
+   ((listp rules)
+    (let ((merged (cl-mapcan #'wkview--parse-rule-array rules)))
+      (when merged
+        (json-serialize (vconcat merged)
+                        :null-object :null
+                        :false-object :false))))
+   (t
+    (user-error "wkview: invalid `wkview-content-block-rules' value %S" rules))))
+
+(defun wkview--apply-content-config ()
+  "Push user scripts, stylesheets, and content rules to the native module."
+  (let ((scripts (wkview--resolve-user-scripts wkview-user-scripts))
+        (styles (wkview--resolve-user-stylesheets wkview-user-stylesheets))
+        (rules (wkview--resolve-content-rules wkview-content-block-rules)))
+    (wkview--set-user-scripts scripts)
+    (wkview--set-user-stylesheets styles)
+    (wkview--set-content-rules rules)
+    (list (length scripts) (length styles) (and rules t))))
+
+;;;###autoload
+(defun wkview-reload-content-config ()
+  "Reload user scripts, custom stylesheets, and content blocking rules."
+  (interactive)
+  (setq wkview--content-config-applied t)
+  (wkview--ensure-module)
+  (pcase-let ((`(,nscripts ,nstyles ,has-rules) (wkview--apply-content-config)))
+    (when (called-interactively-p 'interactive)
+      (message "wkview: reloaded content config (%d script(s), %d stylesheet(s), rules %s)"
+               nscripts nstyles (if has-rules "active" "cleared")))))
+
 (defun wkview--ensure-module ()
   "Load `wkview-module.dylib' and initialize event notifications."
   (unless (featurep 'wkview-module)
@@ -184,7 +340,13 @@ profile (requires macOS 14.0+)."
       (module-load dylib)))
   (wkview--ensure-event-pipe)
   (wkview--install-hooks)
-  (wkview--sync-download-dir))
+  (wkview--sync-download-dir)
+  (when (and (not wkview--content-config-applied)
+             (or wkview-user-scripts
+                 wkview-user-stylesheets
+                 wkview-content-block-rules))
+    (setq wkview--content-config-applied t)
+    (wkview--apply-content-config)))
 
 (defun wkview--ensure-event-pipe ()
   "Ensure the pipe process for native WebKit -> Emacs notifications is live."
@@ -324,7 +486,9 @@ BUFFER, avoiding flicker on splits."
           (message "wkview: downloaded %s" (or path name)))
          ('failed
           (message "wkview: download failed (%s): %s"
-                   name (or err "unknown error"))))))))
+                   name (or err "unknown error"))))))
+    (`(rules ,err)
+     (message "wkview: content rules error: %s" (or err "unknown error")))))
 
 (defun wkview--drain-pending-events ()
   "Drain and dispatch all queued native events."
@@ -338,7 +502,7 @@ BUFFER, avoiding flicker on splits."
     (let* ((kind (match-string 1 line))
            (sid (string-to-number (match-string 2 line)))
            (buf (gethash sid wkview--sessions)))
-      (if (member kind '("find" "download"))
+      (if (member kind '("find" "download" "rules"))
           (wkview--drain-pending-events)
         (when (buffer-live-p buf)
           (pcase kind

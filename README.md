@@ -83,6 +83,16 @@ Each `wkview` buffer can use the default persistent store (`nil`), an ephemeral 
 
 Buffer reuse only matches existing buffers with the same profile.
 
+### User Scripts, Custom CSS, and Content Blocking
+
+Global content configuration applies to all new and existing `wkview` sessions:
+
+- `wkview-user-scripts` — list of JavaScript strings, `.js` file paths, or plists `(:source "..." :file "/path/to/script.js" :at document-start|document-end :all-frames nil|t)`.
+- `wkview-user-stylesheets` — list of CSS strings or `.css` file paths injected safely at document start.
+- `wkview-content-block-rules` — WebKit Content Blocker JSON rules as a file path, raw JSON string, rule vector, or list of files/JSON arrays merged into one rule list.
+
+Configuration is applied automatically on module load if any of the three variables is non-nil; call `M-x wkview-reload-content-config` to re-apply changes live.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

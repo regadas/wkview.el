@@ -41,6 +41,10 @@ static NSMapTable<NSWindow *, NSResponder *> *g_emacsResponders = nil;
 static NSHashTable<NSEvent *> *g_deliveredKeys = nil;
 static NSMutableArray<NSDictionary *> *g_pendingEvents = nil;
 static NSMutableSet<NSString *> *g_reservedDownloadPaths = nil;
+static NSMutableArray<WKUserScript *> *g_userScripts = nil;
+static NSMutableArray<WKUserScript *> *g_userStyleScripts = nil;
+static WKContentRuleList *g_contentRuleList = nil;
+static uint64_t g_contentRulesGeneration = 0;
 static NSString *g_downloadDir = nil;
 static id g_eventMonitor = nil;
 static int64_t g_nextSessionId = 1;
@@ -72,6 +76,35 @@ static void ensure_globals(void) {
     }
     if (!g_reservedDownloadPaths) {
         g_reservedDownloadPaths = [NSMutableSet set];
+    }
+    if (!g_userScripts) {
+        g_userScripts = [NSMutableArray array];
+    }
+    if (!g_userStyleScripts) {
+        g_userStyleScripts = [NSMutableArray array];
+    }
+}
+
+static void apply_content_config_to_controller(WKUserContentController *ucc) {
+    if (!ucc) return;
+    [ucc removeAllUserScripts];
+    for (WKUserScript *s in g_userStyleScripts) {
+        [ucc addUserScript:s];
+    }
+    for (WKUserScript *s in g_userScripts) {
+        [ucc addUserScript:s];
+    }
+    [ucc removeAllContentRuleLists];
+    if (g_contentRuleList) {
+        [ucc addContentRuleList:g_contentRuleList];
+    }
+}
+
+static void apply_content_config_to_all_sessions(void) {
+    for (WKViewSession *s in [g_sessions allValues]) {
+        if (!s.destroyed && s.webView) {
+            apply_content_config_to_controller(s.webView.configuration.userContentController);
+        }
     }
 }
 
@@ -120,10 +153,11 @@ static NSString *sanitize_download_filename(NSString *suggested) {
 static NSString *reserve_unique_download_path(NSString *dir, NSString *suggested, NSError **outError) {
     ensure_globals();
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *stdDir = [[dir stringByExpandingTildeInPath] stringByStandardizingPath];
-    if (![fm createDirectoryAtPath:stdDir withIntermediateDirectories:YES attributes:nil error:outError]) {
+    NSString *expandedDir = [dir stringByExpandingTildeInPath];
+    if (![fm createDirectoryAtPath:expandedDir withIntermediateDirectories:YES attributes:nil error:outError]) {
         return nil;
     }
+    NSString *stdDir = [expandedDir stringByResolvingSymlinksInPath];
     NSString *base = sanitize_download_filename(suggested);
     NSString *ext = [base pathExtension];
     NSString *stem = [base stringByDeletingPathExtension];
@@ -141,7 +175,7 @@ static NSString *reserve_unique_download_path(NSString *dir, NSString *suggested
                 candidate = [NSString stringWithFormat:@"%@ (%d)", stem, i];
             }
             NSString *path = [stdDir stringByAppendingPathComponent:candidate];
-            NSString *parent = [[path stringByDeletingLastPathComponent] stringByStandardizingPath];
+            NSString *parent = [[path stringByDeletingLastPathComponent] stringByResolvingSymlinksInPath];
             if (![parent isEqualToString:stdDir]) {
                 continue;
             }
@@ -696,6 +730,7 @@ static emacs_value F_create(emacs_env *env, ptrdiff_t nargs, emacs_value *args, 
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         cfg.websiteDataStore = store;
         cfg.preferences.elementFullscreenEnabled = YES;
+        apply_content_config_to_controller(cfg.userContentController);
 
         WKViewContainerView *container = [[WKViewContainerView alloc] initWithFrame:NSZeroRect];
         container.hidden = YES;
@@ -999,6 +1034,159 @@ static emacs_value F_set_download_dir(emacs_env *env, ptrdiff_t nargs, emacs_val
     }
 }
 
+static emacs_value F_set_user_scripts(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        ensure_globals();
+        emacs_value Qconsp = env->intern(env, "consp");
+        emacs_value Qcar = env->intern(env, "car");
+        emacs_value Qcdr = env->intern(env, "cdr");
+        emacs_value Qnth = env->intern(env, "nth");
+        emacs_value Qstart = env->intern(env, "document-start");
+        emacs_value Qend = env->intern(env, "document-end");
+
+        NSMutableArray<WKUserScript *> *next = [NSMutableArray array];
+        emacs_value cur = args[0];
+        while (env->is_not_nil(env, cur)) {
+            if (!env->is_not_nil(env, env->funcall(env, Qconsp, 1, &cur))) {
+                return signal_error(env, "wkview: user scripts must be a list");
+            }
+            emacs_value item = env->funcall(env, Qcar, 1, &cur);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+                return env->intern(env, "nil");
+            }
+            if (!env->is_not_nil(env, env->funcall(env, Qconsp, 1, &item))) {
+                return signal_error(env, "wkview: each user script entry must be a list (source injection-time main-frame-only)");
+            }
+            emacs_value idx0[2] = { env->make_integer(env, 0), item };
+            emacs_value idx1[2] = { env->make_integer(env, 1), item };
+            emacs_value idx2[2] = { env->make_integer(env, 2), item };
+            emacs_value vSource = env->funcall(env, Qnth, 2, idx0);
+            emacs_value vAt = env->funcall(env, Qnth, 2, idx1);
+            emacs_value vMain = env->funcall(env, Qnth, 2, idx2);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+                return env->intern(env, "nil");
+            }
+            NSString *source = copy_emacs_string(env, vSource);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return || !source) {
+                return env->intern(env, "nil");
+            }
+            WKUserScriptInjectionTime injTime;
+            if (env->eq(env, vAt, Qstart)) {
+                injTime = WKUserScriptInjectionTimeAtDocumentStart;
+            } else if (env->eq(env, vAt, Qend) || !env->is_not_nil(env, vAt)) {
+                injTime = WKUserScriptInjectionTimeAtDocumentEnd;
+            } else {
+                return signal_error(env, "wkview: injection-time must be 'document-start or 'document-end");
+            }
+            BOOL mainFrameOnly = env->is_not_nil(env, vMain) ? YES : NO;
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+                return env->intern(env, "nil");
+            }
+            WKUserScript *script = [[WKUserScript alloc] initWithSource:source
+                                                          injectionTime:injTime
+                                                       forMainFrameOnly:mainFrameOnly];
+            [next addObject:script];
+            cur = env->funcall(env, Qcdr, 1, &cur);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+                return env->intern(env, "nil");
+            }
+        }
+        g_userScripts = next;
+        apply_content_config_to_all_sessions();
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_set_user_stylesheets(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        ensure_globals();
+        emacs_value Qconsp = env->intern(env, "consp");
+        emacs_value Qcar = env->intern(env, "car");
+        emacs_value Qcdr = env->intern(env, "cdr");
+
+        NSMutableArray<WKUserScript *> *next = [NSMutableArray array];
+        emacs_value cur = args[0];
+        while (env->is_not_nil(env, cur)) {
+            if (!env->is_not_nil(env, env->funcall(env, Qconsp, 1, &cur))) {
+                return signal_error(env, "wkview: user stylesheets must be a list of strings");
+            }
+            emacs_value item = env->funcall(env, Qcar, 1, &cur);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+                return env->intern(env, "nil");
+            }
+            NSString *css = copy_emacs_string(env, item);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return || !css) {
+                return env->intern(env, "nil");
+            }
+            NSError *err = nil;
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[css] options:0 error:&err];
+            if (!jsonData) {
+                return signal_error(env, "wkview: failed to JSON-encode stylesheet");
+            }
+            NSString *jsonArr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            jsonArr = [jsonArr stringByReplacingOccurrencesOfString:@"\u2028" withString:@"\\u2028"];
+            jsonArr = [jsonArr stringByReplacingOccurrencesOfString:@"\u2029" withString:@"\\u2029"];
+            NSString *js = [NSString stringWithFormat:
+                @"(function(){var c=(%@)[0];function a(){var t=document.head||document.documentElement;if(!t)return false;var s=document.createElement('style');s.textContent=c;t.appendChild(s);return true;}if(!a())document.addEventListener('DOMContentLoaded',a,{once:true});})();",
+                jsonArr];
+            WKUserScript *script = [[WKUserScript alloc] initWithSource:js
+                                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                       forMainFrameOnly:NO];
+            [next addObject:script];
+            cur = env->funcall(env, Qcdr, 1, &cur);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+                return env->intern(env, "nil");
+            }
+        }
+        g_userStyleScripts = next;
+        apply_content_config_to_all_sessions();
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_set_content_rules(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        ensure_globals();
+        uint64_t gen = ++g_contentRulesGeneration;
+        NSString *json = nil;
+        if (env->is_not_nil(env, args[0])) {
+            json = copy_emacs_string(env, args[0]);
+            if (env->non_local_exit_check(env) != emacs_funcall_exit_return || !json) {
+                return env->intern(env, "nil");
+            }
+        }
+        if (!json || json.length == 0) {
+            g_contentRuleList = nil;
+            apply_content_config_to_all_sessions();
+            [[WKContentRuleListStore defaultStore]
+                removeContentRuleListForIdentifier:@"wkview-rules"
+                                 completionHandler:nil];
+            return env->intern(env, "t");
+        }
+        [[WKContentRuleListStore defaultStore]
+            compileContentRuleListForIdentifier:@"wkview-rules"
+                         encodedContentRuleList:json
+                              completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
+            if (gen != g_contentRulesGeneration) return;
+            if (error || !ruleList) {
+                NSString *msg = error.localizedDescription ?: @"Failed to compile content rules";
+                enqueue_event(@{
+                    @"kind": @"rules",
+                    @"error": msg,
+                });
+                notify_emacs("rules", 0);
+                return;
+            }
+            g_contentRuleList = ruleList;
+            apply_content_config_to_all_sessions();
+        }];
+        return env->intern(env, "t");
+    }
+}
+
 static emacs_value F_drain_events(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
     (void)nargs; (void)args; (void)data;
     @autoreleasepool {
@@ -1042,6 +1230,13 @@ static emacs_value F_drain_events(emacs_env *env, ptrdiff_t nargs, emacs_value *
                     err ? make_emacs_string(env, err) : env->intern(env, "nil"),
                 };
                 entry = env->funcall(env, Qlist, 5, items);
+            } else if ([kind isEqualToString:@"rules"]) {
+                NSString *err = ev[@"error"] ?: @"Failed to compile content rules";
+                emacs_value items[2] = {
+                    env->intern(env, "rules"),
+                    make_emacs_string(env, err),
+                };
+                entry = env->funcall(env, Qlist, 2, items);
             } else {
                 continue;
             }
@@ -1099,6 +1294,9 @@ int emacs_module_init(struct emacs_runtime *runtime) {
     defun(env, "wkview--find", 2, 5, F_find);
     defun(env, "wkview--find-clear", 1, 1, F_find_clear);
     defun(env, "wkview--set-download-dir", 1, 1, F_set_download_dir);
+    defun(env, "wkview--set-user-scripts", 1, 1, F_set_user_scripts);
+    defun(env, "wkview--set-user-stylesheets", 1, 1, F_set_user_stylesheets);
+    defun(env, "wkview--set-content-rules", 1, 1, F_set_content_rules);
     defun(env, "wkview--drain-events", 0, 0, F_drain_events);
     defun(env, "wkview--info", 1, 1, F_info);
 
