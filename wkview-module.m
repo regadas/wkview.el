@@ -688,9 +688,12 @@ static NSString *copy_emacs_string(emacs_env *env, emacs_value val) {
 
 static emacs_value make_emacs_string(emacs_env *env, NSString *str) {
     if (!str) return env->intern(env, "nil");
-    const char *utf8 = [str UTF8String];
+    NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
     if (!utf8) return env->intern(env, "nil");
-    return env->make_string(env, utf8, (ptrdiff_t)strlen(utf8));
+    if (utf8.length == 0) {
+        return env->make_string(env, "", 0);
+    }
+    return env->make_string(env, (const char *)utf8.bytes, (ptrdiff_t)utf8.length);
 }
 
 static emacs_value signal_error(emacs_env *env, const char *msg) {
@@ -1248,6 +1251,7 @@ static emacs_value F_set_content_rules(emacs_env *env, ptrdiff_t nargs, emacs_va
                 flush_pending_urls();
                 enqueue_event(@{
                     @"kind": @"rules",
+                    @"gen": @(gen),
                     @"ok": @NO,
                     @"error": msg,
                 });
@@ -1259,6 +1263,7 @@ static emacs_value F_set_content_rules(emacs_env *env, ptrdiff_t nargs, emacs_va
             flush_pending_urls();
             enqueue_event(@{
                 @"kind": @"rules",
+                @"gen": @(gen),
                 @"ok": @YES,
             });
             notify_emacs("rules", 0);
@@ -1311,6 +1316,10 @@ static emacs_value F_drain_events(emacs_env *env, ptrdiff_t nargs, emacs_value *
                 };
                 entry = env->funcall(env, Qlist, 5, items);
             } else if ([kind isEqualToString:@"rules"]) {
+                NSNumber *gen = ev[@"gen"];
+                if (gen && [gen unsignedLongLongValue] != g_contentRulesGeneration) {
+                    continue;
+                }
                 BOOL ok = [ev[@"ok"] boolValue];
                 NSString *err = ev[@"error"];
                 emacs_value items[3] = {

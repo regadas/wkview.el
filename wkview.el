@@ -103,6 +103,8 @@ Call `wkview-reload-content-config' after changing this variable."
 (defvar wkview--bind-counter 0)
 (defvar wkview--event-proc nil)
 (defvar wkview--event-pending "")
+(defvar wkview--defer-event-drain nil)
+(defvar wkview--event-drain-needed nil)
 (defvar wkview--syncing nil)
 (defvar wkview--hooks-installed nil)
 (defvar wkview--content-config-applied nil)
@@ -195,6 +197,8 @@ Call `wkview-reload-content-config' after changing this variable."
 
 (defun wkview--sync-download-dir-value (dir)
   "Push DIR to the native module if loaded."
+  (when (and (stringp dir) (file-remote-p dir))
+    (user-error "wkview: download directory must be local: %s" dir))
   (when (and (featurep 'wkview-module)
              (fboundp 'wkview--set-download-dir))
     (wkview--set-download-dir
@@ -208,14 +212,17 @@ Call `wkview-reload-content-config' after changing this variable."
 
 (defun wkview--on-download-dir-change (_symbol newval operation where)
   "Sync `wkview-download-directory' to the native module when set."
-  (when (and (eq operation 'set) (null where))
+  (when (and (memq operation '(set let unlet)) (null where))
     (wkview--sync-download-dir-value newval)))
 
 (add-variable-watcher 'wkview-download-directory #'wkview--on-download-dir-change)
 
 (defun wkview--read-file-string (path)
   "Read UTF-8 contents of regular file at PATH or signal `user-error'."
-  (let ((expanded (wkview--expand-local-file-name path)))
+  (when (file-remote-p path)
+    (user-error "wkview: file must be local: %s" path))
+  (let ((expanded (wkview--expand-local-file-name path))
+        (file-name-handler-alist nil))
     (unless (and (file-regular-p expanded) (file-readable-p expanded))
       (user-error "wkview: cannot read file %s" expanded))
     (with-temp-buffer
@@ -230,11 +237,15 @@ Call `wkview-reload-content-config' after changing this variable."
       ((stringp item)
        (let* ((single-line (not (string-match-p "\n" item)))
               (expanded (and single-line (wkview--expand-local-file-name item)))
+              (readable (and single-line
+                             (let ((file-name-handler-alist nil))
+                               (and (file-regular-p expanded)
+                                    (file-readable-p expanded)))))
               (source (cond
-                       ((and single-line (file-regular-p expanded) (file-readable-p expanded))
+                       (readable
                         (wkview--read-file-string expanded))
                        ((and single-line (string-match-p "\\.js\\'" item))
-                        (user-error "wkview: cannot read script file %s" expanded))
+                        (wkview--read-file-string item))
                        (t item))))
          (list source 'document-end t)))
       ((and (listp item) (keywordp (car item)))
@@ -260,11 +271,15 @@ Call `wkview-reload-content-config' after changing this variable."
      (unless (stringp item)
        (user-error "wkview: invalid stylesheet entry %S" item))
      (let* ((single-line (not (string-match-p "\n" item)))
-            (expanded (and single-line (wkview--expand-local-file-name item))))
+            (expanded (and single-line (wkview--expand-local-file-name item)))
+            (readable (and single-line
+                           (let ((file-name-handler-alist nil))
+                             (and (file-regular-p expanded)
+                                  (file-readable-p expanded))))))
        (cond
         ((and single-line (string-match-p "\\.css\\'" item))
          (wkview--read-file-string expanded))
-        ((and single-line (file-regular-p expanded) (file-readable-p expanded))
+        (readable
          (wkview--read-file-string expanded))
         (t item))))
    sheets))
@@ -304,7 +319,7 @@ Call `wkview-reload-content-config' after changing this variable."
     (let ((trimmed (string-trim rules)))
       (cond
        ((or (string-empty-p trimmed)
-            (string-match-p "\\`\\[[[:space:]]*\\]\\'" trimmed))
+            (string-match-p "\\`\\[[ \t\r\n]*\\]\\'" trimmed))
         nil)
        ((string-prefix-p "[" trimmed) trimmed)
        (t
@@ -312,7 +327,7 @@ Call `wkview-reload-content-config' after changing this variable."
                         (wkview--read-file-string
                          (wkview--expand-local-file-name trimmed)))))
           (unless (or (string-empty-p content)
-                      (string-match-p "\\`\\[[[:space:]]*\\]\\'" content))
+                      (string-match-p "\\`\\[[ \t\r\n]*\\]\\'" content))
             content))))))
    ((vectorp rules)
     (when (> (length rules) 0)
@@ -532,7 +547,9 @@ BUFFER, avoiding flicker on splits."
            (sid (string-to-number (match-string 2 line)))
            (buf (gethash sid wkview--sessions)))
       (if (member kind '("find" "download" "rules"))
-          (wkview--drain-pending-events)
+          (if wkview--defer-event-drain
+              (setq wkview--event-drain-needed t)
+            (wkview--drain-pending-events))
         (when (buffer-live-p buf)
           (pcase kind
             ("update"
@@ -554,13 +571,15 @@ BUFFER, avoiding flicker on splits."
   "Accumulate lines from the native notification pipe and dispatch them."
   (setq wkview--event-pending (concat wkview--event-pending chunk))
   (let* ((lines (split-string wkview--event-pending "\n"))
-         (complete (butlast lines)))
+         (complete (butlast lines))
+         (wkview--defer-event-drain t)
+         (wkview--event-drain-needed nil))
     (setq wkview--event-pending (car (last lines)))
     (dolist (line complete)
       (unless (string-empty-p line)
         (wkview--handle-event-line line)))
-    (when (and complete
-               (featurep 'wkview-module)
+    (when (and (or wkview--event-drain-needed
+                   (and complete (featurep 'wkview-module)))
                (fboundp 'wkview--drain-events))
       (wkview--drain-pending-events))))
 

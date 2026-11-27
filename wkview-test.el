@@ -191,6 +191,31 @@
           (should (buffer-live-p buf))
           (should (equal msgs '("wkview: downloaded /tmp/stranded.pdf"))))))))
 
+(ert-deftest wkview-test-event-filter-single-drain-per-chunk ()
+  (wkview-test--with-mock-env
+    (let ((drain-count 0)
+          (events '((find 1 nil "needle")
+                    (download 1 finished "/tmp/file.zip" nil)
+                    (rules t nil)))
+          (buf (wkview--open-buffer "https://example.com" t)))
+      (cl-letf (((symbol-function 'featurep)
+                 (lambda (feat &optional _sub) (eq feat 'wkview-module)))
+                ((symbol-function 'wkview--info)
+                 (lambda (_sid) '("https://example.com" "Example" nil 1.0)))
+                ((symbol-function 'wkview--drain-events)
+                 (lambda ()
+                   (cl-incf drain-count)
+                   (prog1 events (setq events nil)))))
+        (let ((msgs (wkview-test--capture-messages
+                     (lambda ()
+                       (wkview--event-filter nil "find 1\ndownload 1\nrules 0\nupdate 1\n")))))
+          (should (buffer-live-p buf))
+          (should (= drain-count 1))
+          (should (equal msgs
+                         '("wkview: no match for \"needle\""
+                           "wkview: downloaded /tmp/file.zip"
+                           "wkview: content rules active"))))))))
+
 ;; --- Downloads --------------------------------------------------------------
 
 (ert-deftest wkview-test-download-dir-sync ()
@@ -206,6 +231,40 @@
         ;; Watcher syncs live updates automatically.
         (setq wkview-download-directory "~/other-downloads")
         (should (equal synced (expand-file-name "~/other-downloads")))))))
+
+(ert-deftest wkview-test-download-dir-watcher-let-unlet ()
+  (wkview-test--with-mock-env
+    (let ((calls nil))
+      (cl-letf (((symbol-function 'featurep)
+                 (lambda (feat &optional _sub) (eq feat 'wkview-module)))
+                ((symbol-function 'wkview--set-download-dir)
+                 (lambda (dir) (push dir calls) t)))
+        (let ((outer wkview-download-directory))
+          (let ((wkview-download-directory "/tmp/a"))
+            (setq wkview-download-directory "/tmp/b"))
+          (should (equal (nreverse calls)
+                         (list (wkview--expand-local-file-name "/tmp/a")
+                               (wkview--expand-local-file-name "/tmp/b")
+                               (wkview--expand-local-file-name outer)))))))))
+
+(ert-deftest wkview-test-tramp-inline-probe-and-explicit-remote-error ()
+  (wkview-test--with-mock-env
+    (let* ((handler-called nil)
+           (spy-handler (lambda (op &rest args)
+                          (setq handler-called (cons op args))
+                          (error "file handler must not be called")))
+           (file-name-handler-alist
+            (cons (cons "\\`/https:" spy-handler) file-name-handler-alist)))
+      (should (equal (wkview--resolve-user-scripts '("/https:/.test(location.href);"))
+                     '(("/https:/.test(location.href);" document-end t))))
+      (should-not handler-called)
+      (should (equal (wkview--resolve-user-stylesheets '("/https:foo { color: red; }"))
+                     '("/https:foo { color: red; }")))
+      (should-not handler-called))
+    (should-error (wkview--sync-download-dir-value "/ssh:host:/tmp/dl")
+                  :type 'user-error)
+    (should-error (wkview--read-file-string "/ssh:host:/tmp/dl")
+                  :type 'user-error)))
 
 (ert-deftest wkview-test-tramp-default-dir-and-directory-collision ()
   (wkview-test--with-mock-env
@@ -417,6 +476,22 @@
           ;; Invalid JSON in list signals user-error
           (should-error (wkview--resolve-content-rules '("[not-json"))
                         :type 'user-error))
+      (delete-directory tmp-dir t))))
+
+(ert-deftest wkview-test-content-rules-json-whitespace-in-elisp-mode ()
+  (let* ((tmp-dir (make-temp-file "wkview-ws-" t))
+         (f-nl (expand-file-name "nl.json" tmp-dir))
+         (f-ff (expand-file-name "ff.json" tmp-dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file f-nl (insert "[\n]"))
+          (with-temp-file f-ff (insert "[\f]"))
+          (with-temp-buffer
+            (emacs-lisp-mode)
+            (should-not (wkview--resolve-content-rules "[\n]"))
+            (should (equal (wkview--resolve-content-rules "[\f]") "[\f]"))
+            (should-not (wkview--resolve-content-rules f-nl))
+            (should (equal (wkview--resolve-content-rules f-ff) "[\f]"))))
       (delete-directory tmp-dir t))))
 
 (ert-deftest wkview-test-failed-content-config-does-not-latch ()
