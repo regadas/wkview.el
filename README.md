@@ -23,16 +23,10 @@ In `packages.el`:
            :files (:defaults "Makefile" "*.m")))
 ```
 
-In `config.el`:
+In `config.el` (optional — commands are autoloaded automatically):
 
 ```elisp
-(use-package! wkview
-  :commands (wkview-browse-url
-             wkview-browse-url-other-window
-             wkview-browse-url-external
-             wkview-new-session))
-
-;; Optional: make wkview the default browse-url browser
+;; Make wkview the default browse-url browser
 (setq browse-url-browser-function #'wkview-browse-url-other-window
       browse-url-secondary-browser-function #'wkview-browse-url-external
       browse-url-new-window-flag t)
