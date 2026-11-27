@@ -38,13 +38,13 @@ In `config.el`:
       browse-url-new-window-flag t)
 ```
 
-Build the native module:
+`wkview-module.dylib` compiles automatically on first use (controlled by `wkview-auto-compile`) and rebuilds when `wkview-module.m` changes. You can also rebuild manually with `M-x wkview-compile-module`, or in the package directory:
 
 ```sh
 make
 ```
 
-Pass `EMACS_INCLUDE=/path/to/include` if `emacs-module.h` is not in `/opt/homebrew/include`.
+Pass `EMACS_INCLUDE=/path/to/include` if `emacs-module.h` is not in a standard location.
 
 ## Keybindings (`wkview-mode`)
 

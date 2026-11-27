@@ -44,6 +44,10 @@
   "Pixels to scroll per `wkview-scroll-down' / `wkview-scroll-up' call."
   :type 'integer)
 
+(defcustom wkview-auto-compile t
+  "When non-nil, compile `wkview-module.dylib' automatically if missing or stale."
+  :type 'boolean)
+
 (defvar wkview--module-dir
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory containing `wkview-module.dylib'.")
@@ -87,6 +91,44 @@
 (declare-function evil-set-initial-state "evil")
 (declare-function evil-define-key* "evil")
 
+(defun wkview--find-emacs-include ()
+  "Return a directory containing `emacs-module.h', or nil."
+  (cl-find-if
+   (lambda (dir)
+     (and dir (file-exists-p (expand-file-name "emacs-module.h" dir))))
+   (list (expand-file-name "../../../include" data-directory)
+         (expand-file-name "../Resources/include" invocation-directory)
+         (expand-file-name "../include" invocation-directory)
+         "/opt/homebrew/include"
+         "/usr/local/include")))
+
+;;;###autoload
+(defun wkview-compile-module ()
+  "Compile the native `wkview-module.dylib' dynamic module."
+  (interactive)
+  (unless (executable-find "make")
+    (user-error "Cannot compile wkview module: `make' not found in PATH"))
+  (let* ((default-directory wkview--module-dir)
+         (include-dir (wkview--find-emacs-include))
+         (buf (get-buffer-create "*wkview-compile*"))
+         (args (append (list "-B")
+                       (when include-dir
+                         (list (format "EMACS_INCLUDE=%s" include-dir))))))
+    (unless include-dir
+      (user-error "Cannot find `emacs-module.h'; run `make EMACS_INCLUDE=/path/to/include' in %s"
+                  wkview--module-dir))
+    (with-current-buffer buf
+      (erase-buffer))
+    (message "wkview: compiling native module...")
+    (let ((status (apply #'call-process "make" nil buf nil args)))
+      (if (zerop status)
+          (progn
+            (kill-buffer buf)
+            (message "wkview: compiled wkview-module.dylib"))
+        (pop-to-buffer buf)
+        (user-error "wkview: failed to compile module (exit %s); see *wkview-compile*"
+                    status)))))
+
 (defun wkview--ensure-module ()
   "Load `wkview-module.dylib' and initialize event notifications."
   (unless (featurep 'wkview-module)
@@ -94,9 +136,16 @@
       (user-error "wkview requires graphical macOS NS Emacs"))
     (unless (functionp 'module-load)
       (user-error "Emacs was not built with dynamic module support"))
-    (let ((dylib (expand-file-name "wkview-module.dylib" wkview--module-dir)))
+    (let ((dylib (expand-file-name "wkview-module.dylib" wkview--module-dir))
+          (src (expand-file-name "wkview-module.m" wkview--module-dir)))
+      (when (and wkview-auto-compile
+                 (or (not (file-exists-p dylib))
+                     (and (file-exists-p src)
+                          (file-newer-than-file-p src dylib))))
+        (wkview-compile-module))
       (unless (file-exists-p dylib)
-        (user-error "Missing %s; run `make' in %s" dylib wkview--module-dir))
+        (user-error "Missing %s; run `M-x wkview-compile-module' or `make' in %s"
+                    dylib wkview--module-dir))
       (module-load dylib)))
   (wkview--ensure-event-pipe)
   (wkview--install-hooks))

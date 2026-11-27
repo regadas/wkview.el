@@ -1,4 +1,4 @@
-EMACS_INCLUDE ?= /opt/homebrew/include
+EMACS_INCLUDE ?= $(if $(wildcard /opt/homebrew/include/emacs-module.h),/opt/homebrew/include,/usr/local/include)
 CC ?= clang
 CFLAGS ?= -O2 -Wall -Wextra -fPIC -fobjc-arc -I$(EMACS_INCLUDE)
 LDFLAGS ?= -shared -framework Cocoa -framework WebKit
