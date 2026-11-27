@@ -1,0 +1,663 @@
+// Native macOS WKWebView dynamic module for Emacs NS.
+// One WKWebView per Emacs buffer, positioned via Emacs window pixel edges.
+
+#import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
+#import <emacs-module.h>
+#import <fcntl.h>
+#import <math.h>
+#import <string.h>
+#import <unistd.h>
+
+int plugin_is_GPL_compatible;
+
+// Container view absorbs any key events that bubble up out of WKWebView so
+// unhandled browser keys never leak into EmacsView.
+@interface WKViewContainerView : NSView
+@end
+
+@implementation WKViewContainerView
+- (void)keyDown:(NSEvent *)event { (void)event; }
+- (void)keyUp:(NSEvent *)event { (void)event; }
+- (void)noResponderFor:(SEL)eventSelector { (void)eventSelector; }
+@end
+
+@interface WKViewSession : NSObject <WKNavigationDelegate, WKUIDelegate>
+@property (nonatomic, assign) int64_t sessionId;
+@property (nonatomic, strong) WKViewContainerView *container;
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, weak) NSWindow *hostWindow;
+@property (nonatomic, assign) BOOL observing;
+@property (nonatomic, assign) BOOL destroyed;
+@property (nonatomic, assign) NSTimeInterval lastCrashReload;
+@end
+
+static NSMutableDictionary<NSNumber *, WKViewSession *> *g_sessions = nil;
+static NSMapTable<NSWindow *, NSResponder *> *g_emacsResponders = nil;
+static NSHashTable<NSEvent *> *g_deliveredKeys = nil;
+static id g_eventMonitor = nil;
+static int64_t g_nextSessionId = 1;
+static int g_notifyFd = -1;
+
+static void notify_emacs(const char *kind, int64_t sessionId) {
+    if (g_notifyFd < 0) return;
+    char buf[64];
+    int len = snprintf(buf, sizeof(buf), "%s %lld\n", kind, (long long)sessionId);
+    if (len > 0 && len < (int)sizeof(buf)) {
+        ssize_t ignored = write(g_notifyFd, buf, (size_t)len);
+        (void)ignored;
+    }
+}
+
+static void ensure_globals(void) {
+    if (!g_sessions) {
+        g_sessions = [NSMutableDictionary dictionary];
+    }
+    if (!g_emacsResponders) {
+        g_emacsResponders = [NSMapTable weakToWeakObjectsMapTable];
+    }
+    if (!g_deliveredKeys) {
+        g_deliveredKeys = [NSHashTable hashTableWithOptions:
+                           NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+    }
+}
+
+static BOOL view_is_in_session(NSResponder *responder, WKViewSession *session) {
+    if (!session || session.destroyed || !session.container) return NO;
+    if (![responder isKindOfClass:[NSView class]]) return NO;
+    NSView *v = (NSView *)responder;
+    return (v == session.container || [v isDescendantOf:session.container]);
+}
+
+static BOOL responder_is_any_wkview(NSResponder *responder) {
+    for (WKViewSession *s in [g_sessions allValues]) {
+        if (view_is_in_session(responder, s)) return YES;
+    }
+    return NO;
+}
+
+static NSResponder *find_emacs_responder(NSWindow *win) {
+    if (!win) return nil;
+    NSResponder *saved = [g_emacsResponders objectForKey:win];
+    if (saved && !responder_is_any_wkview(saved)) {
+        return saved;
+    }
+    if (win.firstResponder && !responder_is_any_wkview(win.firstResponder) &&
+        [win.firstResponder isKindOfClass:[NSView class]] &&
+        [[win.firstResponder className] containsString:@"Emacs"]) {
+        [g_emacsResponders setObject:win.firstResponder forKey:win];
+        return win.firstResponder;
+    }
+    NSView *content = win.contentView;
+    if (content && [[content className] containsString:@"Emacs"]) {
+        [g_emacsResponders setObject:content forKey:win];
+        return content;
+    }
+    for (NSView *sub in content.subviews) {
+        if ([[sub className] containsString:@"Emacs"]) {
+            [g_emacsResponders setObject:sub forKey:win];
+            return sub;
+        }
+    }
+    if (content) {
+        [g_emacsResponders setObject:content forKey:win];
+    }
+    return content;
+}
+
+static void blur_session(WKViewSession *session) {
+    if (!session || !session.hostWindow) return;
+    NSWindow *win = session.hostWindow;
+    if (view_is_in_session(win.firstResponder, session)) {
+        NSResponder *emacs = find_emacs_responder(win);
+        if (emacs) {
+            [win makeFirstResponder:emacs];
+        }
+    }
+}
+
+static WKViewSession *focused_session_in_window(NSWindow *win) {
+    if (!win) return nil;
+    NSResponder *fr = win.firstResponder;
+    for (WKViewSession *s in [g_sessions allValues]) {
+        if (s.hostWindow == win && view_is_in_session(fr, s)) {
+            return s;
+        }
+    }
+    return nil;
+}
+
+static BOOL handle_focused_key_event(WKViewSession *session, NSEvent *event) {
+    NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    NSString *chars = event.charactersIgnoringModifiers ?: @"";
+
+    // Plain ESC, Ctrl+`, or Ctrl+g returns keyboard focus to Emacs/Evil.
+    BOOL plainEsc = (mods == 0 && event.keyCode == 53);
+    BOOL ctrlOnly = (mods & NSEventModifierFlagControl) &&
+                    !(mods & NSEventModifierFlagCommand) &&
+                    !(mods & NSEventModifierFlagOption);
+    BOOL ctrlBacktick = ctrlOnly && ([chars isEqualToString:@"`"] || [chars isEqualToString:@"~"] || event.keyCode == 50);
+    BOOL ctrlG = ctrlOnly && [[chars lowercaseString] isEqualToString:@"g"];
+    if (plainEsc || ctrlBacktick || ctrlG) {
+        blur_session(session);
+        notify_emacs("blur", session.sessionId);
+        return YES;
+    }
+
+    // Standard macOS Cmd shortcuts (Emacs NS otherwise intercepts them).
+    BOOL cmdOnly = (mods & NSEventModifierFlagCommand) &&
+                   !(mods & NSEventModifierFlagControl) &&
+                   !(mods & NSEventModifierFlagOption);
+    if (cmdOnly) {
+        NSString *lower = [chars lowercaseString];
+        BOOL shift = (mods & NSEventModifierFlagShift) != 0;
+        if ([lower isEqualToString:@"c"] && !shift) {
+            [NSApp sendAction:@selector(copy:) to:nil from:nil];
+            return YES;
+        }
+        if ([lower isEqualToString:@"v"] && !shift) {
+            [NSApp sendAction:@selector(paste:) to:nil from:nil];
+            return YES;
+        }
+        if ([lower isEqualToString:@"x"] && !shift) {
+            [NSApp sendAction:@selector(cut:) to:nil from:nil];
+            return YES;
+        }
+        if ([lower isEqualToString:@"a"] && !shift) {
+            [NSApp sendAction:@selector(selectAll:) to:nil from:nil];
+            return YES;
+        }
+        if ([lower isEqualToString:@"z"]) {
+            [NSApp sendAction:(shift ? @selector(redo:) : @selector(undo:)) to:nil from:nil];
+            return YES;
+        }
+        if ([lower isEqualToString:@"r"] && !shift) {
+            [session.webView reload];
+            return YES;
+        }
+        if ([chars isEqualToString:@"["] && !shift) {
+            if (session.webView.canGoBack) [session.webView goBack];
+            return YES;
+        }
+        if ([chars isEqualToString:@"]"] && !shift) {
+            if (session.webView.canGoForward) [session.webView goForward];
+            return YES;
+        }
+        if ([chars isEqualToString:@"="] || [chars isEqualToString:@"+"]) {
+            session.webView.pageZoom = fmin(3.0, session.webView.pageZoom + 0.1);
+            notify_emacs("update", session.sessionId);
+            return YES;
+        }
+        if ([chars isEqualToString:@"-"]) {
+            session.webView.pageZoom = fmax(0.3, session.webView.pageZoom - 0.1);
+            notify_emacs("update", session.sessionId);
+            return YES;
+        }
+        if ([chars isEqualToString:@"0"] && !shift) {
+            session.webView.pageZoom = 1.0;
+            notify_emacs("update", session.sessionId);
+            return YES;
+        }
+    }
+
+    return NO;
+}
+
+static void ensure_event_monitor(void) {
+    if (g_eventMonitor) return;
+    NSEventMask mask = NSEventMaskKeyDown | NSEventMaskLeftMouseDown;
+    g_eventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        NSWindow *win = event.window ?: [NSApp keyWindow];
+        if (!win) return event;
+
+        if (event.type == NSEventTypeLeftMouseDown) {
+            WKViewSession *hitSession = nil;
+            for (WKViewSession *s in [g_sessions allValues]) {
+                if (s.destroyed || s.hostWindow != win || s.container.isHiddenOrHasHiddenAncestor) {
+                    continue;
+                }
+                NSPoint pt = [s.container convertPoint:event.locationInWindow fromView:nil];
+                if (NSPointInRect(pt, s.container.bounds)) {
+                    hitSession = s;
+                    break;
+                }
+            }
+            if (hitSession) {
+                notify_emacs("select", hitSession.sessionId);
+            } else {
+                WKViewSession *focused = focused_session_in_window(win);
+                if (focused) {
+                    blur_session(focused);
+                    notify_emacs("blur", focused.sessionId);
+                }
+            }
+            return event;
+        }
+
+        if (event.type == NSEventTypeKeyDown) {
+            // Drop unhandled key-downs asynchronously re-dispatched by WebKit.
+            if ([g_deliveredKeys containsObject:event]) {
+                return nil;
+            }
+            WKViewSession *focused = focused_session_in_window(win);
+            if (!focused) {
+                return event;
+            }
+            if (handle_focused_key_event(focused, event)) {
+                return nil;
+            }
+            [g_deliveredKeys addObject:event];
+            return event;
+        }
+
+        return event;
+    }];
+}
+
+static void maybe_remove_event_monitor(void) {
+    if (g_sessions.count == 0 && g_eventMonitor) {
+        [NSEvent removeMonitor:g_eventMonitor];
+        g_eventMonitor = nil;
+    }
+}
+
+@implementation WKViewSession
+
+- (void)startObserving {
+    if (self.observing || !self.webView) return;
+    [self.webView addObserver:self forKeyPath:@"title" options:0 context:NULL];
+    [self.webView addObserver:self forKeyPath:@"URL" options:0 context:NULL];
+    [self.webView addObserver:self forKeyPath:@"loading" options:0 context:NULL];
+    self.observing = YES;
+}
+
+- (void)stopObserving {
+    if (!self.observing || !self.webView) return;
+    [self.webView removeObserver:self forKeyPath:@"title"];
+    [self.webView removeObserver:self forKeyPath:@"URL"];
+    [self.webView removeObserver:self forKeyPath:@"loading"];
+    self.observing = NO;
+}
+
+- (void)dealloc {
+    [self stopObserving];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    (void)keyPath; (void)object; (void)change; (void)context;
+    if (!self.destroyed) {
+        notify_emacs("update", self.sessionId);
+    }
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if (!self.destroyed) {
+        notify_emacs("update", self.sessionId);
+    }
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    if (self.destroyed) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - self.lastCrashReload > 2.0) {
+        self.lastCrashReload = now;
+        [webView reload];
+    }
+    notify_emacs("update", self.sessionId);
+}
+
+// Open target="_blank" links in the same WKWebView instead of dropping them.
+- (WKWebView *)webView:(WKWebView *)webView
+createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+           forNavigationAction:(WKNavigationAction *)navigationAction
+                windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)configuration; (void)windowFeatures;
+    if (!navigationAction.targetFrame && navigationAction.request.URL) {
+        [webView loadRequest:navigationAction.request];
+    }
+    return nil;
+}
+
+@end
+
+// --- Emacs module helpers ---------------------------------------------------
+
+static NSString *copy_emacs_string(emacs_env *env, emacs_value val) {
+    ptrdiff_t size = 0;
+    if (!env->copy_string_contents(env, val, NULL, &size)) {
+        return nil;
+    }
+    if (size <= 1) return @"";
+    char *buf = malloc((size_t)size);
+    if (!buf) return nil;
+    NSString *result = nil;
+    if (env->copy_string_contents(env, val, buf, &size)) {
+        result = [NSString stringWithUTF8String:buf];
+    }
+    free(buf);
+    return result;
+}
+
+static emacs_value make_emacs_string(emacs_env *env, NSString *str) {
+    if (!str) return env->intern(env, "nil");
+    const char *utf8 = [str UTF8String];
+    if (!utf8) return env->intern(env, "nil");
+    return env->make_string(env, utf8, (ptrdiff_t)strlen(utf8));
+}
+
+static WKViewSession *session_for_arg(emacs_env *env, emacs_value arg) {
+    ensure_globals();
+    int64_t sid = env->extract_integer(env, arg);
+    if (env->non_local_exit_check(env) != emacs_funcall_exit_return) return nil;
+    WKViewSession *s = g_sessions[@(sid)];
+    return (s && !s.destroyed) ? s : nil;
+}
+
+// --- Exposed Elisp functions ------------------------------------------------
+
+static emacs_value F_set_notify_process(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    if (g_notifyFd >= 0) {
+        close(g_notifyFd);
+        g_notifyFd = -1;
+    }
+    if (!env->is_not_nil(env, args[0])) {
+        return env->intern(env, "nil");
+    }
+    int fd = env->open_channel(env, args[0]);
+    if (env->non_local_exit_check(env) != emacs_funcall_exit_return || fd < 0) {
+        return env->intern(env, "nil");
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    g_notifyFd = fd;
+    return env->intern(env, "t");
+}
+
+static emacs_value F_bind_frame(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        ensure_globals();
+        NSString *title = copy_emacs_string(env, args[0]);
+        if (!title) return env->intern(env, "nil");
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win.title isEqualToString:title]) {
+                find_emacs_responder(win);
+                return env->make_integer(env, (int64_t)win.windowNumber);
+            }
+        }
+        return env->intern(env, "nil");
+    }
+}
+
+static emacs_value F_create(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)args; (void)data;
+    @autoreleasepool {
+        ensure_globals();
+        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+        cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+        cfg.preferences.elementFullscreenEnabled = YES;
+
+        WKViewContainerView *container = [[WKViewContainerView alloc] initWithFrame:NSZeroRect];
+        container.hidden = YES;
+
+        WKWebView *webView = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:cfg];
+        webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        webView.allowsBackForwardNavigationGestures = YES;
+        [container addSubview:webView];
+
+        WKViewSession *session = [[WKViewSession alloc] init];
+        session.sessionId = g_nextSessionId++;
+        session.container = container;
+        session.webView = webView;
+        webView.navigationDelegate = session;
+        webView.UIDelegate = session;
+        [session startObserving];
+
+        g_sessions[@(session.sessionId)] = session;
+        ensure_event_monitor();
+        return env->make_integer(env, session.sessionId);
+    }
+}
+
+static emacs_value F_destroy(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        session.destroyed = YES;
+        blur_session(session);
+        [session stopObserving];
+        session.webView.navigationDelegate = nil;
+        session.webView.UIDelegate = nil;
+        [session.webView stopLoading];
+        [session.container removeFromSuperview];
+        [g_sessions removeObjectForKey:@(session.sessionId)];
+        maybe_remove_event_monitor();
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_load_url(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        NSString *urlStr = copy_emacs_string(env, args[1]);
+        if (!session || !urlStr) return env->intern(env, "nil");
+        NSURL *url = [NSURL URLWithString:urlStr];
+        if (!url) return env->intern(env, "nil");
+        if (url.isFileURL) {
+            [session.webView loadFileURL:url allowingReadAccessToURL:[url URLByDeletingLastPathComponent]];
+        } else {
+            [session.webView loadRequest:[NSURLRequest requestWithURL:url]];
+        }
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_place(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+
+        int64_t winNum = env->extract_integer(env, args[1]);
+        double x = (double)env->extract_integer(env, args[2]);
+        double y = (double)env->extract_integer(env, args[3]);
+        double w = (double)env->extract_integer(env, args[4]);
+        double h = (double)env->extract_integer(env, args[5]);
+        if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+            return env->intern(env, "nil");
+        }
+
+        NSWindow *win = [NSApp windowWithWindowNumber:(NSInteger)winNum];
+        NSView *host = win.contentView;
+        if (!win || !host || w <= 0.0 || h <= 0.0) {
+            blur_session(session);
+            session.container.hidden = YES;
+            return env->intern(env, "nil");
+        }
+
+        find_emacs_responder(win);
+
+        if (session.container.superview != host) {
+            blur_session(session);
+            [session.container removeFromSuperview];
+            [host addSubview:session.container positioned:NSWindowAbove relativeTo:nil];
+            session.hostWindow = win;
+        }
+
+        CGFloat ox = host.bounds.origin.x + x;
+        CGFloat oy = host.isFlipped
+            ? (host.bounds.origin.y + y)
+            : (NSMaxY(host.bounds) - (y + h));
+        NSRect rect = NSMakeRect(ox, oy, w, h);
+
+        if (!NSEqualRects(session.container.frame, rect)) {
+            session.container.frame = rect;
+            session.webView.frame = session.container.bounds;
+            [session.container setNeedsLayout:YES];
+            [session.container layoutSubtreeIfNeeded];
+        }
+        if (session.container.isHidden) {
+            session.container.hidden = NO;
+            [session.webView setNeedsDisplay:YES];
+        }
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_hide(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        blur_session(session);
+        session.container.hidden = YES;
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_focus(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session || !session.hostWindow || session.container.isHidden) {
+            return env->intern(env, "nil");
+        }
+        find_emacs_responder(session.hostWindow);
+        [session.hostWindow makeFirstResponder:session.webView];
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_blur(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        blur_session(session);
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_focused_p(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session || !session.hostWindow) return env->intern(env, "nil");
+        BOOL focused = view_is_in_session(session.hostWindow.firstResponder, session);
+        return env->intern(env, focused ? "t" : "nil");
+    }
+}
+
+static emacs_value F_reload(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        [session.webView reload];
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_back(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session || !session.webView.canGoBack) return env->intern(env, "nil");
+        [session.webView goBack];
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_forward(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session || !session.webView.canGoForward) return env->intern(env, "nil");
+        [session.webView goForward];
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_set_zoom(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        double factor = env->extract_float(env, args[1]);
+        if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+            return env->intern(env, "nil");
+        }
+        session.webView.pageZoom = fmax(0.3, fmin(3.0, factor));
+        return env->make_float(env, session.webView.pageZoom);
+    }
+}
+
+static emacs_value F_eval_js(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        NSString *script = copy_emacs_string(env, args[1]);
+        if (!session || !script) return env->intern(env, "nil");
+        [session.webView evaluateJavaScript:script completionHandler:nil];
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_info(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        emacs_value items[4] = {
+            make_emacs_string(env, session.webView.URL.absoluteString ?: @""),
+            make_emacs_string(env, session.webView.title ?: @""),
+            env->intern(env, session.webView.isLoading ? "t" : "nil"),
+            env->make_float(env, session.webView.pageZoom),
+        };
+        return env->funcall(env, env->intern(env, "list"), 4, items);
+    }
+}
+
+static void defun(emacs_env *env, const char *name, ptrdiff_t min_arity, ptrdiff_t max_arity,
+                  emacs_value (*fn)(emacs_env *, ptrdiff_t, emacs_value *, void *)) {
+    emacs_value f = env->make_function(env, min_arity, max_arity, fn, NULL, NULL);
+    emacs_value sym = env->intern(env, name);
+    emacs_value args[2] = { sym, f };
+    env->funcall(env, env->intern(env, "fset"), 2, args);
+}
+
+int emacs_module_init(struct emacs_runtime *runtime) {
+    if ((size_t)runtime->size < sizeof(*runtime)) return 1;
+    emacs_env *env = runtime->get_environment(runtime);
+    if ((size_t)env->size < sizeof(struct emacs_env_28)) return 2;
+
+    defun(env, "wkview--set-notify-process", 1, 1, F_set_notify_process);
+    defun(env, "wkview--bind-frame", 1, 1, F_bind_frame);
+    defun(env, "wkview--create", 0, 0, F_create);
+    defun(env, "wkview--destroy", 1, 1, F_destroy);
+    defun(env, "wkview--load-url", 2, 2, F_load_url);
+    defun(env, "wkview--place", 6, 6, F_place);
+    defun(env, "wkview--hide", 1, 1, F_hide);
+    defun(env, "wkview--focus", 1, 1, F_focus);
+    defun(env, "wkview--blur", 1, 1, F_blur);
+    defun(env, "wkview--focused-p", 1, 1, F_focused_p);
+    defun(env, "wkview--reload", 1, 1, F_reload);
+    defun(env, "wkview--back", 1, 1, F_back);
+    defun(env, "wkview--forward", 1, 1, F_forward);
+    defun(env, "wkview--set-zoom", 2, 2, F_set_zoom);
+    defun(env, "wkview--eval-js", 2, 2, F_eval_js);
+    defun(env, "wkview--info", 1, 1, F_info);
+
+    emacs_value feat = env->intern(env, "wkview-module");
+    env->funcall(env, env->intern(env, "provide"), 1, &feat);
+    return 0;
+}

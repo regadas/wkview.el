@@ -1,0 +1,567 @@
+;;; wkview.el --- Native macOS WKWebView buffers for Emacs -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Filipe Regadas
+
+;; Author: Filipe Regadas <oss@regadas.email>
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "28.1"))
+;; Keywords: hypermedia, tools, macos
+;; URL: https://github.com/regadas/wkview.el
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Native macOS WKWebView dynamic module for Emacs NS: one WKWebView per
+;; Emacs buffer, positioned directly from `window-inside-pixel-edges' so
+;; splits, resizes, popups, and workspace switches stay cleanly aligned.
+;; Requires graphical macOS NS Emacs 28+ built with dynamic modules (no
+;; `--with-xwidgets' required).
+
+;;; Code:
+
+(require 'browse-url)
+(require 'cl-lib)
+(require 'subr-x)
+
+(defgroup wkview nil
+  "Native macOS WKWebView buffers."
+  :group 'external
+  :prefix "wkview-")
+
+(defcustom wkview-scroll-step 120
+  "Pixels to scroll per `wkview-scroll-down' / `wkview-scroll-up' call."
+  :type 'integer)
+
+(defvar wkview--module-dir
+  (file-name-directory (or load-file-name buffer-file-name default-directory))
+  "Directory containing `wkview-module.dylib'.")
+
+(defvar wkview--sessions (make-hash-table :test #'eql)
+  "Map of session ID -> buffer.")
+
+(defvar wkview--frame-ids (make-hash-table :test #'eq :weakness 'key)
+  "Weak map of Emacs NS frame -> macOS NSWindow windowNumber.")
+
+(defvar wkview--bind-counter 0)
+(defvar wkview--event-proc nil)
+(defvar wkview--event-pending "")
+(defvar wkview--syncing nil)
+(defvar wkview--hooks-installed nil)
+
+(defvar-local wkview--session-id nil)
+(defvar-local wkview--window nil)
+(defvar-local wkview--url "")
+(defvar-local wkview--title "")
+(defvar-local wkview--loading nil)
+(defvar-local wkview--zoom 1.0)
+(defvar-local wkview--focused nil)
+
+(declare-function wkview--set-notify-process "wkview-module")
+(declare-function wkview--bind-frame "wkview-module")
+(declare-function wkview--create "wkview-module")
+(declare-function wkview--destroy "wkview-module")
+(declare-function wkview--load-url "wkview-module")
+(declare-function wkview--place "wkview-module")
+(declare-function wkview--hide "wkview-module")
+(declare-function wkview--focus "wkview-module")
+(declare-function wkview--blur "wkview-module")
+(declare-function wkview--focused-p "wkview-module")
+(declare-function wkview--reload "wkview-module")
+(declare-function wkview--back "wkview-module")
+(declare-function wkview--forward "wkview-module")
+(declare-function wkview--set-zoom "wkview-module")
+(declare-function wkview--eval-js "wkview-module")
+(declare-function wkview--info "wkview-module")
+(declare-function evil-set-initial-state "evil")
+(declare-function evil-define-key* "evil")
+
+(defun wkview--ensure-module ()
+  "Load `wkview-module.dylib' and initialize event notifications."
+  (unless (featurep 'wkview-module)
+    (unless (and (eq system-type 'darwin) (featurep 'ns))
+      (user-error "wkview requires graphical macOS NS Emacs"))
+    (unless (functionp 'module-load)
+      (user-error "Emacs was not built with dynamic module support"))
+    (let ((dylib (expand-file-name "wkview-module.dylib" wkview--module-dir)))
+      (unless (file-exists-p dylib)
+        (user-error "Missing %s; run `make' in %s" dylib wkview--module-dir))
+      (module-load dylib)))
+  (wkview--ensure-event-pipe)
+  (wkview--install-hooks))
+
+(defun wkview--ensure-event-pipe ()
+  "Ensure the pipe process for native WebKit -> Emacs notifications is live."
+  (unless (process-live-p wkview--event-proc)
+    (setq wkview--event-pending ""
+          wkview--event-proc
+          (make-pipe-process
+           :name "wkview-events"
+           :noquery t
+           :coding 'utf-8-unix
+           :filter #'wkview--event-filter))
+    (wkview--set-notify-process wkview--event-proc)))
+
+(defun wkview--install-hooks ()
+  "Install global layout hooks once."
+  (unless wkview--hooks-installed
+    (add-hook 'window-configuration-change-hook #'wkview--sync-all)
+    (add-hook 'window-size-change-functions #'wkview--on-size-change)
+    (add-hook 'window-state-change-functions #'wkview--on-size-change)
+    (add-hook 'window-selection-change-functions #'wkview--on-selection-change)
+    (add-hook 'delete-frame-functions #'wkview--on-delete-frame)
+    (setq wkview--hooks-installed t)))
+
+(defun wkview--frame-window-number (frame)
+  "Return macOS windowNumber for graphical NS FRAME, caching per frame."
+  (when (and (frame-live-p frame)
+             (eq (framep frame) 'ns)
+             (not (frame-parent frame)))
+    (or (gethash frame wkview--frame-ids)
+        (let ((orig-title (frame-parameter frame 'title))
+              (token (format "__wkview_bind_%d__" (cl-incf wkview--bind-counter))))
+          (unwind-protect
+              (progn
+                (set-frame-parameter frame 'title token)
+                (when-let ((win-num (wkview--bind-frame token)))
+                  (puthash frame win-num wkview--frame-ids)
+                  win-num))
+            (when (frame-live-p frame)
+              (set-frame-parameter frame 'title orig-title)))))))
+
+(defun wkview--buffer-window (buffer)
+  "Pick the single best visible NS window displaying BUFFER, or nil.
+Keeps the view in its current window while that window still displays
+BUFFER, avoiding flicker on splits."
+  (let* ((cur (buffer-local-value 'wkview--window buffer))
+         (sel (selected-window))
+         (ns-win-p (lambda (w)
+                     (and (window-live-p w)
+                          (eq (window-buffer w) buffer)
+                          (let ((f (window-frame w)))
+                            (and (eq (framep f) 'ns)
+                                 (not (frame-parent f))
+                                 (frame-visible-p f)))))))
+    (cond
+     ((funcall ns-win-p cur) cur)
+     ((funcall ns-win-p sel) sel)
+     (t (cl-find-if ns-win-p (get-buffer-window-list buffer 'no-minibuf 'visible))))))
+
+(defun wkview--sync-all (&rest _args)
+  "Synchronize all live WebKit views with their current Emacs window geometry."
+  (when (and (featurep 'wkview-module)
+             (not wkview--syncing)
+             (> (hash-table-count wkview--sessions) 0))
+    (let ((wkview--syncing t)
+          (sel-buf (and (window-live-p (selected-window))
+                        (window-buffer (selected-window))))
+          stale)
+      (maphash
+       (lambda (sid buf)
+         (if (not (buffer-live-p buf))
+             (push sid stale)
+           (let ((win (wkview--buffer-window buf)))
+             (with-current-buffer buf
+               (setq wkview--window win))
+             (if win
+                 (pcase-let* ((`(,left ,top ,right ,bottom) (window-inside-pixel-edges win))
+                              (w (- right left))
+                              (h (- bottom top))
+                              (win-num (wkview--frame-window-number (window-frame win))))
+                   (if (and win-num (> w 0) (> h 0))
+                       (wkview--place sid win-num left top w h)
+                     (wkview--hide sid)))
+               (wkview--hide sid)))
+           ;; If Emacs selected another buffer, release WebKit keyboard focus.
+           (when (and (not (eq buf sel-buf))
+                      (wkview--focused-p sid))
+             (wkview--blur sid)
+             (with-current-buffer buf
+               (setq wkview--focused nil)))))
+       wkview--sessions)
+      (dolist (sid stale)
+        (remhash sid wkview--sessions)
+        (wkview--destroy sid)))))
+
+(defun wkview--on-size-change (_frame)
+  (wkview--sync-all))
+
+(defun wkview--on-selection-change (_frame)
+  (wkview--sync-all))
+
+(defun wkview--on-delete-frame (frame)
+  (remhash frame wkview--frame-ids)
+  (wkview--sync-all))
+
+(defun wkview--update-buffer-state (buf sid)
+  "Refresh URL, title, loading state, and buffer name for BUF/SID."
+  (when (buffer-live-p buf)
+    (pcase-let ((`(,url ,title ,loading ,zoom) (wkview--info sid)))
+      (with-current-buffer buf
+        (setq wkview--url (or url "")
+              wkview--title (or title "")
+              wkview--loading loading
+              wkview--zoom (or zoom 1.0))
+        (let* ((label (if (string-empty-p wkview--title)
+                          (if (string-empty-p wkview--url) "blank" wkview--url)
+                        wkview--title))
+               (short (truncate-string-to-width label 50 nil nil "…"))
+               (target (format "*wkview: %s*" short)))
+          (unless (equal (buffer-name buf) target)
+            (rename-buffer target t)))
+        (force-mode-line-update)))))
+
+(defun wkview--handle-event-line (line)
+  "Handle one event LINE from the native WebKit pipe."
+  (when (string-match "\\`\\([a-z]+\\) \\([0-9]+\\)\\'" line)
+    (let* ((kind (match-string 1 line))
+           (sid (string-to-number (match-string 2 line)))
+           (buf (gethash sid wkview--sessions)))
+      (when (buffer-live-p buf)
+        (pcase kind
+          ("update"
+           (wkview--update-buffer-state buf sid))
+          ("select"
+           (when-let ((win (and (not (minibuffer-window-active-p (selected-window)))
+                                (wkview--buffer-window buf))))
+             (unless (eq win (selected-window))
+               (select-window win)))
+           (with-current-buffer buf
+             (setq wkview--focused t)
+             (force-mode-line-update)))
+          ("blur"
+           (with-current-buffer buf
+             (setq wkview--focused nil)
+             (force-mode-line-update))))))))
+
+(defun wkview--event-filter (_proc chunk)
+  "Accumulate lines from the native notification pipe and dispatch them."
+  (setq wkview--event-pending (concat wkview--event-pending chunk))
+  (let ((lines (split-string wkview--event-pending "\n")))
+    (setq wkview--event-pending (car (last lines)))
+    (dolist (line (butlast lines))
+      (unless (string-empty-p line)
+        (wkview--handle-event-line line)))))
+
+(defun wkview--on-kill-buffer ()
+  "Destroy the native WKWebView session when its Emacs buffer is killed."
+  (when-let ((sid wkview--session-id))
+    (setq wkview--session-id nil)
+    (remhash sid wkview--sessions)
+    (when (featurep 'wkview-module)
+      (wkview--destroy sid))))
+
+(defun wkview--mode-line ()
+  "Compact mode-line status string."
+  (concat "WKView"
+          (if wkview--focused "[WEB]" "")
+          (if wkview--loading "..." "")))
+
+(defun wkview--require-session ()
+  "Return the current buffer's live session ID or signal `user-error'."
+  (or wkview--session-id
+      (user-error "Not in a live wkview buffer")))
+
+(defun wkview--normalize-url (url)
+  "Ensure URL has a scheme; prepend https:// for bare hosts."
+  (let ((trimmed (string-trim url)))
+    (if (string-match-p "\\`[A-Za-z][A-Za-z0-9+.-]*:" trimmed)
+        trimmed
+      (concat "https://" trimmed))))
+
+;; --- Interactive commands ---------------------------------------------------
+
+(defun wkview-focus ()
+  "Focus the WebKit view so keyboard input goes to the page.
+Press ESC, C-g, or C-` to return keyboard focus to Emacs."
+  (interactive)
+  (let ((sid (wkview--require-session)))
+    (when (eq (window-buffer (selected-window)) (current-buffer))
+      (setq wkview--window (selected-window)))
+    (wkview--sync-all)
+    (when (wkview--focus sid)
+      (setq wkview--focused t)
+      (force-mode-line-update))))
+
+(defun wkview-blur ()
+  "Return keyboard focus from WebKit back to Emacs."
+  (interactive)
+  (when-let ((sid wkview--session-id))
+    (wkview--blur sid)
+    (setq wkview--focused nil)
+    (force-mode-line-update)))
+
+(defun wkview-reload ()
+  "Reload the current WebKit page."
+  (interactive)
+  (wkview--reload (wkview--require-session)))
+
+(defun wkview-back ()
+  "Navigate back in WebKit history."
+  (interactive)
+  (wkview--back (wkview--require-session)))
+
+(defun wkview-forward ()
+  "Navigate forward in WebKit history."
+  (interactive)
+  (wkview--forward (wkview--require-session)))
+
+(defun wkview-scroll-down (&optional pixels)
+  "Scroll WebKit page down by PIXELS (default `wkview-scroll-step')."
+  (interactive)
+  (wkview--eval-js (wkview--require-session)
+                   (format "window.scrollBy(0, %d);" (or pixels wkview-scroll-step))))
+
+(defun wkview-scroll-up (&optional pixels)
+  "Scroll WebKit page up by PIXELS (default `wkview-scroll-step')."
+  (interactive)
+  (wkview--eval-js (wkview--require-session)
+                   (format "window.scrollBy(0, %d);" (- (or pixels wkview-scroll-step)))))
+
+(defun wkview-scroll-half-down ()
+  "Scroll WebKit page down by half a viewport."
+  (interactive)
+  (wkview--eval-js (wkview--require-session)
+                   "window.scrollBy(0, Math.round(window.innerHeight * 0.5));"))
+
+(defun wkview-scroll-half-up ()
+  "Scroll WebKit page up by half a viewport."
+  (interactive)
+  (wkview--eval-js (wkview--require-session)
+                   "window.scrollBy(0, -Math.round(window.innerHeight * 0.5));"))
+
+(defun wkview-scroll-top ()
+  "Scroll WebKit page to the top."
+  (interactive)
+  (wkview--eval-js (wkview--require-session) "window.scrollTo(0, 0);"))
+
+(defun wkview-scroll-bottom ()
+  "Scroll WebKit page to the bottom."
+  (interactive)
+  (wkview--eval-js (wkview--require-session)
+                   "window.scrollTo(0, document.documentElement.scrollHeight);"))
+
+(defun wkview-zoom-in ()
+  "Increase page zoom by 10%."
+  (interactive)
+  (let* ((sid (wkview--require-session))
+         (z (wkview--set-zoom sid (+ (or wkview--zoom 1.0) 0.1))))
+    (setq wkview--zoom z)
+    (message "Zoom: %d%%" (round (* 100 z)))))
+
+(defun wkview-zoom-out ()
+  "Decrease page zoom by 10%."
+  (interactive)
+  (let* ((sid (wkview--require-session))
+         (z (wkview--set-zoom sid (- (or wkview--zoom 1.0) 0.1))))
+    (setq wkview--zoom z)
+    (message "Zoom: %d%%" (round (* 100 z)))))
+
+(defun wkview-zoom-reset ()
+  "Reset page zoom to 100%."
+  (interactive)
+  (let* ((sid (wkview--require-session))
+         (z (wkview--set-zoom sid 1.0)))
+    (setq wkview--zoom z)
+    (message "Zoom: 100%%")))
+
+(defun wkview-copy-url ()
+  "Copy current WebKit URL to the kill ring."
+  (interactive)
+  (let* ((sid (wkview--require-session))
+         (url (car (wkview--info sid))))
+    (if (and url (not (string-empty-p url)))
+        (progn
+          (kill-new url)
+          (message "Copied: %s" url))
+      (user-error "No URL loaded"))))
+
+;;;###autoload
+(defun wkview-browse-url-external (url &optional _new-window)
+  "Open URL in the external macOS browser."
+  (interactive
+   (progn
+     (require 'browse-url)
+     (browse-url-interactive-arg "External URL: ")))
+  (browse-url-default-macosx-browser url))
+
+(defun wkview-open-external ()
+  "Open the current WebKit URL in the external browser."
+  (interactive)
+  (let* ((sid (wkview--require-session))
+         (url (car (wkview--info sid))))
+    (if (and url (not (string-empty-p url)))
+        (wkview-browse-url-external url)
+      (user-error "No URL loaded"))))
+
+(defun wkview-goto-url (url)
+  "Navigate the current WebKit buffer to URL."
+  (interactive
+   (let* ((sid (wkview--require-session))
+          (cur (car (wkview--info sid))))
+     (list (read-string "URL: " cur))))
+  (let ((sid (wkview--require-session))
+        (norm (wkview--normalize-url url)))
+    (setq wkview--url norm)
+    (wkview--load-url sid norm)))
+
+;;;###autoload
+(defun wkview-new-session (url)
+  "Open URL in a brand-new `wkview-mode' buffer in the current window."
+  (interactive
+   (progn
+     (require 'browse-url)
+     (list (car (browse-url-interactive-arg "wkview new URL: ")))))
+  (wkview-browse-url url t))
+
+(defvar wkview-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "i") #'wkview-focus)
+    (define-key map (kbd "RET") #'wkview-focus)
+    (define-key map (kbd "C-`") #'wkview-blur)
+    (define-key map (kbd "r") #'wkview-reload)
+    (define-key map (kbd "g") #'wkview-goto-url)
+    (define-key map (kbd "t") #'wkview-new-session)
+    (define-key map (kbd "H") #'wkview-back)
+    (define-key map (kbd "L") #'wkview-forward)
+    (define-key map (kbd "[") #'wkview-back)
+    (define-key map (kbd "]") #'wkview-forward)
+    (define-key map (kbd "j") #'wkview-scroll-down)
+    (define-key map (kbd "k") #'wkview-scroll-up)
+    (define-key map (kbd "n") #'wkview-scroll-down)
+    (define-key map (kbd "p") #'wkview-scroll-up)
+    (define-key map (kbd "C-d") #'wkview-scroll-half-down)
+    (define-key map (kbd "C-u") #'wkview-scroll-half-up)
+    (define-key map (kbd "<") #'wkview-scroll-top)
+    (define-key map (kbd ">") #'wkview-scroll-bottom)
+    (define-key map (kbd "+") #'wkview-zoom-in)
+    (define-key map (kbd "=") #'wkview-zoom-in)
+    (define-key map (kbd "-") #'wkview-zoom-out)
+    (define-key map (kbd "0") #'wkview-zoom-reset)
+    (define-key map (kbd "y") #'wkview-copy-url)
+    (define-key map (kbd "w") #'wkview-copy-url)
+    (define-key map (kbd "o") #'wkview-open-external)
+    map)
+  "Keymap for `wkview-mode'.")
+
+(define-derived-mode wkview-mode special-mode "WKView"
+  "Major mode hosting a native macOS WKWebView."
+  (setq-local mode-name '(:eval (wkview--mode-line)))
+  (setq-local cursor-type nil)
+  (setq-local truncate-lines t)
+  (setq-local show-trailing-whitespace nil)
+  (when (bound-and-true-p display-line-numbers-mode)
+    (display-line-numbers-mode -1))
+  (add-hook 'kill-buffer-hook #'wkview--on-kill-buffer nil t)
+  (add-hook 'change-major-mode-hook #'wkview--on-kill-buffer nil t))
+
+(with-eval-after-load 'evil
+  (evil-set-initial-state 'wkview-mode 'normal)
+  (evil-define-key* 'normal wkview-mode-map
+    (kbd "i") #'wkview-focus
+    (kbd "RET") #'wkview-focus
+    (kbd "C-`") #'wkview-blur
+    (kbd "r") #'wkview-reload
+    (kbd "g r") #'wkview-reload
+    (kbd "g o") #'wkview-goto-url
+    (kbd "O") #'wkview-goto-url
+    (kbd "t") #'wkview-new-session
+    (kbd "g g") #'wkview-scroll-top
+    (kbd "G") #'wkview-scroll-bottom
+    (kbd "j") #'wkview-scroll-down
+    (kbd "k") #'wkview-scroll-up
+    (kbd "C-d") #'wkview-scroll-half-down
+    (kbd "C-u") #'wkview-scroll-half-up
+    (kbd "H") #'wkview-back
+    (kbd "L") #'wkview-forward
+    (kbd "[") #'wkview-back
+    (kbd "]") #'wkview-forward
+    (kbd "+") #'wkview-zoom-in
+    (kbd "=") #'wkview-zoom-in
+    (kbd "-") #'wkview-zoom-out
+    (kbd "0") #'wkview-zoom-reset
+    (kbd "y") #'wkview-copy-url
+    (kbd "o") #'wkview-open-external
+    (kbd "q") #'quit-window))
+
+(defun wkview--live-buffer-p (buf)
+  "Return non-nil if BUF is a live `wkview-mode' buffer with a session."
+  (and (buffer-live-p buf)
+       (with-current-buffer buf
+         (and (derived-mode-p 'wkview-mode)
+              wkview--session-id))))
+
+(defun wkview--latest-buffer ()
+  "Return the most recently used live `wkview-mode' buffer, or nil."
+  (cl-find-if #'wkview--live-buffer-p (buffer-list)))
+
+(defun wkview--open-buffer (url new-session)
+  "Create or reuse a `wkview-mode' buffer and start loading URL.
+When NEW-SESSION is nil, reuse the most recent live `wkview-mode' buffer.
+When NEW-SESSION is a buffer, reuse it if live, otherwise create a new one.
+Any other non-nil value creates a new buffer."
+  (wkview--ensure-module)
+  (let* ((norm (wkview--normalize-url url))
+         (reuse (cond
+                 ((bufferp new-session)
+                  (and (wkview--live-buffer-p new-session) new-session))
+                 ((not new-session)
+                  (wkview--latest-buffer))))
+         (buf (or reuse (generate-new-buffer (format "*wkview: %s*" norm)))))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'wkview-mode)
+        (wkview-mode))
+      (unless wkview--session-id
+        (let ((sid (wkview--create)))
+          (setq wkview--session-id sid)
+          (puthash sid buf wkview--sessions)))
+      (setq wkview--url norm)
+      (wkview--load-url wkview--session-id norm))
+    buf))
+
+;;;###autoload
+(defun wkview-browse-url (url &optional new-session)
+  "Open URL in a native macOS WKWebView buffer in the current window.
+When NEW-SESSION is nil, reuse the most recent `wkview-mode' buffer.
+When NEW-SESSION is a buffer, reuse that buffer if live (or create a new
+one).  Any other non-nil value (controlled interactively by
+`browse-url-new-window-flag' and prefix arg) creates a new buffer."
+  (interactive
+   (progn
+     (require 'browse-url)
+     (browse-url-interactive-arg "wkview URL: ")))
+  (let ((buf (wkview--open-buffer url new-session)))
+    (switch-to-buffer buf)
+    (wkview--sync-all)
+    buf))
+
+;;;###autoload
+(defun wkview-browse-url-other-window (url &optional new-session)
+  "Open URL in a native macOS WKWebView buffer in another window.
+NEW-SESSION has the same meaning as in `wkview-browse-url'."
+  (interactive
+   (progn
+     (require 'browse-url)
+     (browse-url-interactive-arg "wkview URL (other window): ")))
+  (let ((buf (wkview--open-buffer url new-session)))
+    (pop-to-buffer buf)
+    (wkview--sync-all)
+    buf))
+
+(put 'wkview-browse-url 'browse-url-browser-kind 'internal)
+(put 'wkview-browse-url-other-window 'browse-url-browser-kind 'internal)
+(put 'wkview-browse-url-external 'browse-url-browser-kind 'external)
+
+(provide 'wkview)
+;;; wkview.el ends here

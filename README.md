@@ -1,0 +1,70 @@
+# wkview.el
+
+Native macOS `WKWebView` buffers for Emacs NS via a dynamic module — no `--with-xwidgets` build required.
+
+Each Emacs buffer owns a `WKWebView` positioned directly from `window-inside-pixel-edges`, so splits, resizes, popups, and workspace switches stay aligned.
+
+## Requirements
+
+- macOS 12.3+
+- Graphical macOS NS Emacs 28.1+ built with dynamic modules (`--with-modules`)
+- Xcode Command Line Tools (`clang`, `make`)
+
+## Installation
+
+### Doom Emacs
+
+In `packages.el`:
+
+```elisp
+(package! wkview
+  :recipe (:host github
+           :repo "regadas/wkview.el"
+           :files (:defaults "Makefile" "*.m")))
+```
+
+In `config.el`:
+
+```elisp
+(use-package! wkview
+  :commands (wkview-browse-url
+             wkview-browse-url-other-window
+             wkview-browse-url-external
+             wkview-new-session))
+
+;; Optional: make wkview the default browse-url browser
+(setq browse-url-browser-function #'wkview-browse-url-other-window
+      browse-url-secondary-browser-function #'wkview-browse-url-external
+      browse-url-new-window-flag t)
+```
+
+Build the native module:
+
+```sh
+make
+```
+
+Pass `EMACS_INCLUDE=/path/to/include` if `emacs-module.h` is not in `/opt/homebrew/include`.
+
+## Keybindings (`wkview-mode`)
+
+| Key | Action |
+| --- | --- |
+| `i` / `RET` | Focus WebKit view for page input |
+| `ESC` / `C-g` / `` C-` `` | Blur WebKit view back to Emacs |
+| `j` / `k` / `C-d` / `C-u` | Scroll down / up / half-page |
+| `g g` / `G` (`<` / `>`) | Scroll top / bottom |
+| `H` / `L` (`[` / `]`) | History back / forward |
+| `r` | Reload |
+| `g` / `g o` / `O` | Go to URL |
+| `t` | Open URL in a new session |
+| `+` / `-` / `0` | Zoom in / out / reset |
+| `y` / `w` | Copy current URL |
+| `o` | Open current URL in external browser |
+| `q` | Quit window |
+
+While focused in the page, standard macOS `Cmd` shortcuts (`c`, `v`, `x`, `a`, `z`, `Shift-z`, `r`, `[`, `]`, `+`, `-`, `0`) work as expected.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

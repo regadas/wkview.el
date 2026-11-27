@@ -1,0 +1,4 @@
+wkview-module.dylib
+*.elc
+*.o
+.DS_Store
