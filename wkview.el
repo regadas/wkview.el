@@ -48,6 +48,11 @@
   "When non-nil, compile `wkview-module.dylib' automatically if missing or stale."
   :type 'boolean)
 
+(defcustom wkview-inspectable t
+  "When non-nil, allow Safari Web Inspector to attach to WKWebView sessions.
+Requires macOS 13.3+."
+  :type 'boolean)
+
 (defvar wkview--module-dir
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory containing `wkview-module.dylib'.")
@@ -71,6 +76,7 @@
 (defvar-local wkview--loading nil)
 (defvar-local wkview--zoom 1.0)
 (defvar-local wkview--focused nil)
+(defvar-local wkview--inspectable nil)
 
 (declare-function wkview--set-notify-process "wkview-module")
 (declare-function wkview--bind-frame "wkview-module")
@@ -87,6 +93,7 @@
 (declare-function wkview--forward "wkview-module")
 (declare-function wkview--set-zoom "wkview-module")
 (declare-function wkview--eval-js "wkview-module")
+(declare-function wkview--set-inspectable "wkview-module")
 (declare-function wkview--info "wkview-module")
 (declare-function evil-set-initial-state "evil")
 (declare-function evil-define-key* "evil")
@@ -425,6 +432,17 @@ Press ESC, C-g, or C-` to return keyboard focus to Emacs."
     (setq wkview--zoom z)
     (message "Zoom: 100%%")))
 
+(defun wkview-toggle-inspectable ()
+  "Toggle Safari Web Inspector support for the current WebKit buffer."
+  (interactive)
+  (let* ((sid (wkview--require-session))
+         (next (not wkview--inspectable)))
+    (if (wkview--set-inspectable sid next)
+        (progn
+          (setq wkview--inspectable next)
+          (message "wkview: Web Inspector %s" (if next "enabled" "disabled")))
+      (user-error "wkview: Web Inspector requires macOS 13.3+"))))
+
 (defun wkview-copy-url ()
   "Copy current WebKit URL to the kill ring."
   (interactive)
@@ -573,7 +591,9 @@ Any other non-nil value creates a new buffer."
         (wkview-mode))
       (unless wkview--session-id
         (let ((sid (wkview--create)))
-          (setq wkview--session-id sid)
+          (setq wkview--session-id sid
+                wkview--inspectable (and wkview-inspectable t))
+          (wkview--set-inspectable sid wkview--inspectable)
           (puthash sid buf wkview--sessions)))
       (setq wkview--url norm)
       (wkview--load-url wkview--session-id norm))

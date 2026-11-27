@@ -59,6 +59,12 @@ Pass `EMACS_INCLUDE=/path/to/include` if `emacs-module.h` is not in a standard l
 
 While focused in the page, standard macOS `Cmd` shortcuts (`c`, `v`, `x`, `a`, `z`, `Shift-z`, `r`, `[`, `]`, `+`, `-`, `0`) work as expected.
 
+## Configuration
+
+### Web Inspector
+
+Web Inspector support is enabled by default on macOS 13.3+ (`wkview-inspectable` is `t`), allowing Safari's Develop menu to inspect `wkview` sessions. Toggle it per buffer with `M-x wkview-toggle-inspectable`.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

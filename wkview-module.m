@@ -612,6 +612,23 @@ static emacs_value F_eval_js(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
     }
 }
 
+static emacs_value F_set_inspectable(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        BOOL flag = env->is_not_nil(env, args[1]) ? YES : NO;
+        if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+            return env->intern(env, "nil");
+        }
+        if (@available(macOS 13.3, *)) {
+            session.webView.inspectable = flag;
+            return env->intern(env, "t");
+        }
+        return env->intern(env, "nil");
+    }
+}
+
 static emacs_value F_info(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
     (void)nargs; (void)data;
     @autoreleasepool {
@@ -655,6 +672,7 @@ int emacs_module_init(struct emacs_runtime *runtime) {
     defun(env, "wkview--forward", 1, 1, F_forward);
     defun(env, "wkview--set-zoom", 2, 2, F_set_zoom);
     defun(env, "wkview--eval-js", 2, 2, F_eval_js);
+    defun(env, "wkview--set-inspectable", 2, 2, F_set_inspectable);
     defun(env, "wkview--info", 1, 1, F_info);
 
     emacs_value feat = env->intern(env, "wkview-module");
