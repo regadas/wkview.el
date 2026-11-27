@@ -77,6 +77,7 @@ Requires macOS 13.3+."
 (defvar-local wkview--zoom 1.0)
 (defvar-local wkview--focused nil)
 (defvar-local wkview--inspectable nil)
+(defvar-local wkview--last-search nil)
 
 (declare-function wkview--set-notify-process "wkview-module")
 (declare-function wkview--bind-frame "wkview-module")
@@ -94,6 +95,9 @@ Requires macOS 13.3+."
 (declare-function wkview--set-zoom "wkview-module")
 (declare-function wkview--eval-js "wkview-module")
 (declare-function wkview--set-inspectable "wkview-module")
+(declare-function wkview--find "wkview-module")
+(declare-function wkview--find-clear "wkview-module")
+(declare-function wkview--drain-events "wkview-module")
 (declare-function wkview--info "wkview-module")
 (declare-function evil-set-initial-state "evil")
 (declare-function evil-define-key* "evil")
@@ -278,28 +282,43 @@ BUFFER, avoiding flicker on splits."
             (rename-buffer target t)))
         (force-mode-line-update)))))
 
+(defun wkview--handle-queued-event (event)
+  "Dispatch one structured EVENT returned by `wkview--drain-events'."
+  (pcase event
+    (`(find ,_sid ,found ,query)
+     (unless found
+       (message "wkview: no match for %S" query)))))
+
+(defun wkview--drain-pending-events ()
+  "Drain and dispatch all queued native events."
+  (when (fboundp 'wkview--drain-events)
+    (dolist (event (wkview--drain-events))
+      (wkview--handle-queued-event event))))
+
 (defun wkview--handle-event-line (line)
   "Handle one event LINE from the native WebKit pipe."
   (when (string-match "\\`\\([a-z]+\\) \\([0-9]+\\)\\'" line)
     (let* ((kind (match-string 1 line))
            (sid (string-to-number (match-string 2 line)))
            (buf (gethash sid wkview--sessions)))
-      (when (buffer-live-p buf)
-        (pcase kind
-          ("update"
-           (wkview--update-buffer-state buf sid))
-          ("select"
-           (when-let ((win (and (not (minibuffer-window-active-p (selected-window)))
-                                (wkview--buffer-window buf))))
-             (unless (eq win (selected-window))
-               (select-window win)))
-           (with-current-buffer buf
-             (setq wkview--focused t)
-             (force-mode-line-update)))
-          ("blur"
-           (with-current-buffer buf
-             (setq wkview--focused nil)
-             (force-mode-line-update))))))))
+      (if (equal kind "find")
+          (wkview--drain-pending-events)
+        (when (buffer-live-p buf)
+          (pcase kind
+            ("update"
+             (wkview--update-buffer-state buf sid))
+            ("select"
+             (when-let ((win (and (not (minibuffer-window-active-p (selected-window)))
+                                  (wkview--buffer-window buf))))
+               (unless (eq win (selected-window))
+                 (select-window win)))
+             (with-current-buffer buf
+               (setq wkview--focused t)
+               (force-mode-line-update)))
+            ("blur"
+             (with-current-buffer buf
+               (setq wkview--focused nil)
+               (force-mode-line-update)))))))))
 
 (defun wkview--event-filter (_proc chunk)
   "Accumulate lines from the native notification pipe and dispatch them."
@@ -443,6 +462,40 @@ Press ESC, C-g, or C-` to return keyboard focus to Emacs."
           (message "wkview: Web Inspector %s" (if next "enabled" "disabled")))
       (user-error "wkview: Web Inspector requires macOS 13.3+"))))
 
+(defun wkview-find (query)
+  "Search for QUERY in the current WebKit page.
+Empty input clears the active search highlight."
+  (interactive
+   (list (read-string "Find in page: " wkview--last-search)))
+  (let ((sid (wkview--require-session)))
+    (if (string-empty-p query)
+        (wkview-find-clear)
+      (setq wkview--last-search query)
+      (wkview--find sid query nil nil t))))
+
+(defun wkview-find-next ()
+  "Jump to the next match for `wkview--last-search'."
+  (interactive)
+  (let ((sid (wkview--require-session)))
+    (if (and wkview--last-search (not (string-empty-p wkview--last-search)))
+        (wkview--find sid wkview--last-search nil nil t)
+      (call-interactively #'wkview-find))))
+
+(defun wkview-find-previous ()
+  "Jump to the previous match for `wkview--last-search'."
+  (interactive)
+  (let ((sid (wkview--require-session)))
+    (if (and wkview--last-search (not (string-empty-p wkview--last-search)))
+        (wkview--find sid wkview--last-search t nil t)
+      (call-interactively #'wkview-find))))
+
+(defun wkview-find-clear ()
+  "Clear the current find-in-page highlight and search state."
+  (interactive)
+  (let ((sid (wkview--require-session)))
+    (setq wkview--last-search nil)
+    (wkview--find-clear sid)))
+
 (defun wkview-copy-url ()
   "Copy current WebKit URL to the kill ring."
   (interactive)
@@ -519,6 +572,9 @@ Press ESC, C-g, or C-` to return keyboard focus to Emacs."
     (define-key map (kbd "y") #'wkview-copy-url)
     (define-key map (kbd "w") #'wkview-copy-url)
     (define-key map (kbd "o") #'wkview-open-external)
+    (define-key map (kbd "/") #'wkview-find)
+    (define-key map (kbd "C-s") #'wkview-find-next)
+    (define-key map (kbd "C-r") #'wkview-find-previous)
     map)
   "Keymap for `wkview-mode'.")
 
@@ -560,6 +616,9 @@ Press ESC, C-g, or C-` to return keyboard focus to Emacs."
     (kbd "0") #'wkview-zoom-reset
     (kbd "y") #'wkview-copy-url
     (kbd "o") #'wkview-open-external
+    (kbd "/") #'wkview-find
+    (kbd "n") #'wkview-find-next
+    (kbd "N") #'wkview-find-previous
     (kbd "q") #'quit-window))
 
 (defun wkview--live-buffer-p (buf)

@@ -35,6 +35,7 @@ int plugin_is_GPL_compatible;
 static NSMutableDictionary<NSNumber *, WKViewSession *> *g_sessions = nil;
 static NSMapTable<NSWindow *, NSResponder *> *g_emacsResponders = nil;
 static NSHashTable<NSEvent *> *g_deliveredKeys = nil;
+static NSMutableArray<NSDictionary *> *g_pendingEvents = nil;
 static id g_eventMonitor = nil;
 static int64_t g_nextSessionId = 1;
 static int g_notifyFd = -1;
@@ -59,6 +60,16 @@ static void ensure_globals(void) {
     if (!g_deliveredKeys) {
         g_deliveredKeys = [NSHashTable hashTableWithOptions:
                            NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+    }
+    if (!g_pendingEvents) {
+        g_pendingEvents = [NSMutableArray array];
+    }
+}
+
+static void enqueue_event(NSDictionary *event) {
+    ensure_globals();
+    @synchronized(g_pendingEvents) {
+        [g_pendingEvents addObject:event];
     }
 }
 
@@ -629,6 +640,105 @@ static emacs_value F_set_inspectable(emacs_env *env, ptrdiff_t nargs, emacs_valu
     }
 }
 
+static emacs_value F_find(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        NSString *query = copy_emacs_string(env, args[1]);
+        if (env->non_local_exit_check(env) != emacs_funcall_exit_return || !query) {
+            return env->intern(env, "nil");
+        }
+        BOOL backwards = (nargs >= 3 && env->is_not_nil(env, args[2])) ? YES : NO;
+        BOOL caseSensitive = (nargs >= 4 && env->is_not_nil(env, args[3])) ? YES : NO;
+        BOOL wraps = (nargs >= 5) ? (env->is_not_nil(env, args[4]) ? YES : NO) : YES;
+        if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+            return env->intern(env, "nil");
+        }
+
+        if (query.length == 0) {
+            [session.webView evaluateJavaScript:@"window.getSelection && window.getSelection().removeAllRanges();"
+                              completionHandler:nil];
+            return env->intern(env, "t");
+        }
+
+        if (@available(macOS 11.0, *)) {
+            WKFindConfiguration *cfg = [[WKFindConfiguration alloc] init];
+            cfg.backwards = backwards;
+            cfg.caseSensitive = caseSensitive;
+            cfg.wraps = wraps;
+            int64_t sid = session.sessionId;
+            __weak WKViewSession *weakSession = session;
+            [session.webView findString:query
+                      withConfiguration:cfg
+                      completionHandler:^(WKFindResult *result) {
+                WKViewSession *s = weakSession;
+                if (!s || s.destroyed) return;
+                enqueue_event(@{
+                    @"kind": @"find",
+                    @"sid": @(sid),
+                    @"found": @(result.matchFound),
+                    @"query": query,
+                });
+                notify_emacs("find", sid);
+            }];
+            return env->intern(env, "t");
+        }
+        return env->intern(env, "nil");
+    }
+}
+
+static emacs_value F_find_clear(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    @autoreleasepool {
+        WKViewSession *session = session_for_arg(env, args[0]);
+        if (!session) return env->intern(env, "nil");
+        [session.webView evaluateJavaScript:@"window.getSelection && window.getSelection().removeAllRanges();"
+                          completionHandler:nil];
+        return env->intern(env, "t");
+    }
+}
+
+static emacs_value F_drain_events(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)args; (void)data;
+    @autoreleasepool {
+        ensure_globals();
+        NSArray<NSDictionary *> *batch = nil;
+        @synchronized(g_pendingEvents) {
+            if (g_pendingEvents.count == 0) {
+                return env->intern(env, "nil");
+            }
+            batch = [g_pendingEvents copy];
+            [g_pendingEvents removeAllObjects];
+        }
+        emacs_value Qlist = env->intern(env, "list");
+        emacs_value Qcons = env->intern(env, "cons");
+        emacs_value acc = env->intern(env, "nil");
+        for (NSInteger i = (NSInteger)batch.count - 1; i >= 0; i--) {
+            NSDictionary *ev = batch[(NSUInteger)i];
+            NSString *kind = ev[@"kind"];
+            emacs_value entry = env->intern(env, "nil");
+            if ([kind isEqualToString:@"find"]) {
+                int64_t sid = [ev[@"sid"] longLongValue];
+                BOOL found = [ev[@"found"] boolValue];
+                NSString *query = ev[@"query"] ?: @"";
+                emacs_value items[4] = {
+                    env->intern(env, "find"),
+                    env->make_integer(env, sid),
+                    env->intern(env, found ? "t" : "nil"),
+                    make_emacs_string(env, query),
+                };
+                entry = env->funcall(env, Qlist, 4, items);
+            } else {
+                continue;
+            }
+            emacs_value pair[2] = { entry, acc };
+            acc = env->funcall(env, Qcons, 2, pair);
+        }
+        return acc;
+    }
+}
+
 static emacs_value F_info(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
     (void)nargs; (void)data;
     @autoreleasepool {
@@ -673,6 +783,9 @@ int emacs_module_init(struct emacs_runtime *runtime) {
     defun(env, "wkview--set-zoom", 2, 2, F_set_zoom);
     defun(env, "wkview--eval-js", 2, 2, F_eval_js);
     defun(env, "wkview--set-inspectable", 2, 2, F_set_inspectable);
+    defun(env, "wkview--find", 2, 5, F_find);
+    defun(env, "wkview--find-clear", 1, 1, F_find_clear);
+    defun(env, "wkview--drain-events", 0, 0, F_drain_events);
     defun(env, "wkview--info", 1, 1, F_info);
 
     emacs_value feat = env->intern(env, "wkview-module");

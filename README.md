@@ -55,7 +55,11 @@ Pass `EMACS_INCLUDE=/path/to/include` if `emacs-module.h` is not in a standard l
 | `+` / `-` / `0` | Zoom in / out / reset |
 | `y` / `w` | Copy current URL |
 | `o` | Open current URL in external browser |
+| `/` | Find in page (`wkview-find`) |
+| `n` / `N` (evil) or `C-s` / `C-r` | Next / previous find match (`wkview-find-next` / `wkview-find-previous`) |
 | `q` | Quit window |
+
+Use `M-x wkview-find-clear` (or search for an empty string) to clear the find highlight. In non-evil `wkview-mode`, `n`/`p` remain bound to scrolling.
 
 While focused in the page, standard macOS `Cmd` shortcuts (`c`, `v`, `x`, `a`, `z`, `Shift-z`, `r`, `[`, `]`, `+`, `-`, `0`) work as expected.
 
