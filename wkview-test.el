@@ -29,8 +29,9 @@
          (created-profiles nil)
          (inspectable-calls nil)
          (loaded-urls nil)
-         (created-buffers nil))
-     (ignore next-sid created-profiles inspectable-calls loaded-urls)
+         (created-buffers nil)
+         (orig-generate-new-buffer (symbol-function 'generate-new-buffer)))
+     (ignore next-sid created-profiles inspectable-calls loaded-urls created-buffers)
      (cl-letf (((symbol-function 'wkview--ensure-module) #'ignore)
                ((symbol-function 'wkview--sync-all) #'ignore)
                ((symbol-function 'wkview--create)
@@ -47,7 +48,16 @@
                   (push (cons sid url) loaded-urls)
                   t)))
        (unwind-protect
-           (progn ,@body)
+           (cl-letf (((symbol-function 'buffer-list)
+                      (lambda (&optional _frame)
+                        (cl-remove-if-not #'buffer-live-p created-buffers)))
+                     ((symbol-function 'generate-new-buffer)
+                      (lambda (name &optional inhibit-buffer-hooks)
+                        (let ((b (funcall orig-generate-new-buffer
+                                          name inhibit-buffer-hooks)))
+                          (push b created-buffers)
+                          b))))
+             ,@body)
          (dolist (b created-buffers)
            (when (buffer-live-p b)
              (kill-buffer b)))))))
@@ -67,7 +77,6 @@
 (ert-deftest wkview-test-inspectable-applied-and-toggled ()
   (wkview-test--with-mock-env
     (let ((buf (wkview--open-buffer "https://example.com" t)))
-      (push buf created-buffers)
       (should (equal inspectable-calls '((1 . t))))
       (with-current-buffer buf
         (should wkview--inspectable)
@@ -80,14 +89,41 @@
           (should (equal (car inspectable-calls) '(1 . t)))
           (should (equal msgs '("wkview: Web Inspector enabled"))))))))
 
+(ert-deftest wkview-test-fixture-isolates-preexisting-buffers ()
+  (let ((preexisting (generate-new-buffer "*wkview-preexisting*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer preexisting
+            (wkview-mode)
+            (setq wkview--session-id 999
+                  wkview--profile nil))
+          (wkview-test--with-mock-env
+            (let ((fresh (wkview--open-buffer "https://isolated.test" nil nil)))
+              (should-not (eq fresh preexisting))))
+          (should (buffer-live-p preexisting)))
+      (when (buffer-live-p preexisting)
+        (with-current-buffer preexisting
+          (setq wkview--session-id nil))
+        (kill-buffer preexisting)))))
+
 (ert-deftest wkview-test-inspectable-unsupported-macos ()
   (wkview-test--with-mock-env
-    (let ((buf (wkview--open-buffer "https://example.com" t)))
-      (push buf created-buffers)
-      (cl-letf (((symbol-function 'wkview--set-inspectable)
-                 (lambda (_sid _flag) nil)))
+    (cl-letf (((symbol-function 'wkview--set-inspectable)
+               (lambda (_sid _flag) nil)))
+      (let ((buf (wkview--open-buffer "https://example.com" t)))
         (with-current-buffer buf
+          (should-not wkview--inspectable)
           (should-error (wkview-toggle-inspectable) :type 'user-error))))))
+
+(ert-deftest wkview-test-open-buffer-cleans-up-on-create-error ()
+  (wkview-test--with-mock-env
+    (cl-letf (((symbol-function 'wkview--create)
+               (lambda (&optional _profile)
+                 (error "native create failed"))))
+      (should-error (wkview--open-buffer "https://fail.example" t "work"))
+      (should (= (length created-buffers) 1))
+      (should-not (buffer-live-p (car created-buffers)))
+      (should (null (buffer-list))))))
 
 ;; --- Find in page -----------------------------------------------------------
 
@@ -96,7 +132,6 @@
     (let ((find-calls nil)
           (clear-calls nil)
           (buf (wkview--open-buffer "https://example.com" t)))
-      (push buf created-buffers)
       (cl-letf (((symbol-function 'wkview--find)
                  (lambda (sid query back cs wrap)
                    (push (list sid query back cs wrap) find-calls)
@@ -108,22 +143,24 @@
         (with-current-buffer buf
           (wkview-find "hello")
           (should (equal wkview--last-search "hello"))
-          (should (equal (car find-calls) '(1 "hello" nil nil t)))
 
           (wkview-find-next)
-          (should (equal (car find-calls) '(1 "hello" nil nil t)))
 
           (wkview-find-previous)
-          (should (equal (car find-calls) '(1 "hello" t nil t)))
 
           (wkview-find "")
           (should-not wkview--last-search)
-          (should (equal clear-calls '(1)))
 
           (wkview-find "world")
           (wkview-find-clear)
           (should-not wkview--last-search)
-          (should (equal clear-calls '(1 1))))))))
+
+          (should (equal (nreverse find-calls)
+                         '((1 "hello" nil nil t)
+                           (1 "hello" nil nil t)
+                           (1 "hello" t nil t)
+                           (1 "world" nil nil t))))
+          (should (equal (nreverse clear-calls) '(1 1))))))))
 
 (ert-deftest wkview-test-find-event-drain-messages ()
   (wkview-test--with-mock-env
@@ -137,6 +174,23 @@
                        (wkview--event-filter nil "find 1\n")))))
           (should (equal msgs '("wkview: no match for \"missing\""))))))))
 
+(ert-deftest wkview-test-queued-events-drained-on-update-line ()
+  (wkview-test--with-mock-env
+    (let ((events '((download 1 finished "/tmp/stranded.pdf" nil)))
+          (buf (wkview--open-buffer "https://example.com" t)))
+      (cl-letf (((symbol-function 'featurep)
+                 (lambda (feat &optional _sub) (eq feat 'wkview-module)))
+                ((symbol-function 'wkview--info)
+                 (lambda (_sid) '("https://example.com" "Example" nil 1.0)))
+                ((symbol-function 'wkview--drain-events)
+                 (lambda ()
+                   (prog1 events (setq events nil)))))
+        (let ((msgs (wkview-test--capture-messages
+                     (lambda ()
+                       (wkview--event-filter nil "update 1\n")))))
+          (should (buffer-live-p buf))
+          (should (equal msgs '("wkview: downloaded /tmp/stranded.pdf"))))))))
+
 ;; --- Downloads --------------------------------------------------------------
 
 (ert-deftest wkview-test-download-dir-sync ()
@@ -148,7 +202,40 @@
                 ((symbol-function 'wkview--set-download-dir)
                  (lambda (dir) (setq synced dir) t)))
         (wkview--sync-download-dir)
-        (should (equal synced (expand-file-name "~/tmp-downloads")))))))
+        (should (equal synced (expand-file-name "~/tmp-downloads")))
+        ;; Watcher syncs live updates automatically.
+        (setq wkview-download-directory "~/other-downloads")
+        (should (equal synced (expand-file-name "~/other-downloads")))))))
+
+(ert-deftest wkview-test-tramp-default-dir-and-directory-collision ()
+  (wkview-test--with-mock-env
+    (let* ((tmp-dir (make-temp-file "wkview-dir-" t))
+           (synced nil)
+           (wkview-download-directory "relative-dl"))
+      (unwind-protect
+          (let ((default-directory "/ssh:fake-remote-host:/var/tmp/"))
+            (cl-letf (((symbol-function 'featurep)
+                       (lambda (feat &optional _sub) (eq feat 'wkview-module)))
+                      ((symbol-function 'wkview--set-download-dir)
+                       (lambda (dir) (setq synced dir) t)))
+              (wkview--sync-download-dir)
+              (should-not (file-remote-p synced))
+              (should (equal synced
+                             (let ((file-name-handler-alist nil))
+                               (expand-file-name "relative-dl" "~/"))))
+              ;; Inline JS/CSS must not touch TRAMP when default-directory is remote.
+              (should (equal (wkview--resolve-user-scripts '("console.log(42);"))
+                             '(("console.log(42);" document-end t))))
+              (should (equal (wkview--resolve-user-stylesheets '("body { margin: 0; }"))
+                             '("body { margin: 0; }")))
+              ;; A directory path must not trigger insert-file-contents file-error.
+              (should (equal (wkview--resolve-user-scripts (list tmp-dir))
+                             (list (list tmp-dir 'document-end t))))
+              (should (equal (wkview--resolve-user-stylesheets (list tmp-dir))
+                             (list tmp-dir)))
+              (should-error (wkview--read-file-string tmp-dir)
+                            :type 'user-error)))
+        (delete-directory tmp-dir t)))))
 
 (ert-deftest wkview-test-download-event-drain-messages ()
   (wkview-test--with-mock-env
@@ -174,7 +261,6 @@
            (buf-inc (wkview--open-buffer "https://inc.test" nil 'ephemeral))
            (buf-work (wkview--open-buffer "https://work.test" nil "work"))
            (buf-ephem-str (wkview--open-buffer "https://ephem-str.test" nil "ephemeral")))
-      (setq created-buffers (list buf-default buf-inc buf-work buf-ephem-str))
       ;; All four profiles must get distinct buffers.
       (should-not (eq buf-default buf-inc))
       (should-not (eq buf-default buf-work))
@@ -196,28 +282,61 @@
       ;; Explicit buffer arg only reused when profile matches.
       (should (eq (wkview--open-buffer "https://work3.test" buf-work "work") buf-work))
       (let ((mismatch (wkview--open-buffer "https://mismatch.test" buf-work "personal")))
-        (push mismatch created-buffers)
         (should-not (eq mismatch buf-work))
         (should (equal (buffer-local-value 'wkview--profile mismatch) "personal")))
 
       ;; Dead buffer fallback creates a fresh buffer.
       (kill-buffer buf-work)
       (let ((fresh (wkview--open-buffer "https://work4.test" buf-work "work")))
-        (push fresh created-buffers)
         (should (buffer-live-p fresh))
         (should-not (eq fresh buf-work))
-        (should (equal (buffer-local-value 'wkview--profile fresh) "work"))))))
+        (should (equal (buffer-local-value 'wkview--profile fresh) "work")))
+
+      ;; Exact sequence of native wkview--create calls.
+      (should (equal (nreverse created-profiles)
+                     '(nil ephemeral "work" "ephemeral" "personal" "work"))))))
+
+(ert-deftest wkview-test-mutable-profile-string-copied ()
+  (wkview-test--with-mock-env
+    (let* ((prof (copy-sequence "work"))
+           (buf (wkview--open-buffer "https://work.test" nil prof)))
+      (aset prof 0 ?X)
+      (should (equal (buffer-local-value 'wkview--profile buf) "work"))
+      (should (eq (wkview--open-buffer "https://work2.test" nil "work") buf))
+      (let ((other (wkview--open-buffer "https://xork.test" nil prof)))
+        (should-not (eq other buf))
+        (should (equal (buffer-local-value 'wkview--profile other) "Xork"))))))
+
+(ert-deftest wkview-test-new-session-preserves-profile ()
+  (wkview-test--with-mock-env
+    (cl-letf (((symbol-function 'switch-to-buffer) #'identity))
+      (let* ((inc1 (wkview-browse-url-ephemeral "https://inc1.test"))
+             (inc2 (with-current-buffer inc1
+                     (wkview-new-session "https://inc2.test")))
+             (work1 (wkview-browse-url-profile "https://work1.test" "work"))
+             (work2 (with-current-buffer work1
+                      (wkview-new-session "https://work2.test")))
+             (wkview-default-profile "default-prof")
+             (outside (with-temp-buffer
+                        (wkview-new-session "https://outside.test"))))
+        (should-not (eq inc1 inc2))
+        (should (eq (buffer-local-value 'wkview--profile inc2) 'ephemeral))
+        (should-not (eq work1 work2))
+        (should (equal (buffer-local-value 'wkview--profile work2) "work"))
+        (should (equal (buffer-local-value 'wkview--profile outside) "default-prof"))
+        (should (equal (nreverse created-profiles)
+                       '(ephemeral ephemeral "work" "work" "default-prof")))))))
 
 (ert-deftest wkview-test-browse-url-profile-commands ()
   (wkview-test--with-mock-env
     (cl-letf (((symbol-function 'switch-to-buffer) #'identity))
       (let ((b1 (wkview-browse-url-ephemeral "https://incognito.test"))
             (b2 (wkview-browse-url-profile "https://corp.test" "corp")))
-        (setq created-buffers (list b1 b2))
         (should (eq (buffer-local-value 'wkview--profile b1) 'ephemeral))
         (should (equal (buffer-local-value 'wkview--profile b2) "corp"))
         (should-error (wkview-browse-url-profile "https://bad.test" "")
-                      :type 'user-error)))))
+                      :type 'user-error)
+        (should (equal (nreverse created-profiles) '(ephemeral "corp")))))))
 
 ;; --- User scripts, CSS, and content blocking --------------------------------
 
@@ -263,17 +382,24 @@
 (ert-deftest wkview-test-resolve-content-rules ()
   (let* ((tmp-dir (make-temp-file "wkview-test-" t))
          (f1 (expand-file-name "rules1.json" tmp-dir))
-         (f2 (expand-file-name "rules2.json" tmp-dir)))
+         (f2 (expand-file-name "rules2.json" tmp-dir))
+         (fempty (expand-file-name "empty.json" tmp-dir)))
     (unwind-protect
         (progn
           (with-temp-file f1
             (insert "[{\"trigger\":{\"url-filter\":\"ads\\\\.\"},\"action\":{\"type\":\"block\"}}]"))
           (with-temp-file f2
             (insert "[{\"trigger\":{\"url-filter\":\"track\\\\.\"},\"action\":{\"type\":\"block\"}}]"))
-          ;; Nil & empty
+          (with-temp-file fempty
+            (insert " [ \n ] "))
+          ;; Nil & empty (including empty JSON arrays)
           (should-not (wkview--resolve-content-rules nil))
           (should-not (wkview--resolve-content-rules ""))
+          (should-not (wkview--resolve-content-rules "[]"))
+          (should-not (wkview--resolve-content-rules "[  \n\t ]"))
+          (should-not (wkview--resolve-content-rules fempty))
           (should-not (wkview--resolve-content-rules '()))
+          (should-not (wkview--resolve-content-rules '([] "[]")))
           ;; Single raw JSON string
           (should (equal (wkview--resolve-content-rules "[{\"a\":1}]") "[{\"a\":1}]"))
           ;; Single file
@@ -293,7 +419,23 @@
                         :type 'user-error))
       (delete-directory tmp-dir t))))
 
-(ert-deftest wkview-test-reload-content-config-and-rules-error ()
+(ert-deftest wkview-test-failed-content-config-does-not-latch ()
+  (wkview-test--with-mock-env
+    (let ((pushed-rules 'unset)
+          (wkview-user-scripts '("/nonexistent/wkview-missing-script.js")))
+      (cl-letf (((symbol-function 'wkview--set-user-scripts) #'ignore)
+                ((symbol-function 'wkview--set-user-stylesheets) #'ignore)
+                ((symbol-function 'wkview--set-content-rules)
+                 (lambda (r) (setq pushed-rules r) t)))
+        (should-error (wkview-reload-content-config) :type 'user-error)
+        (should-not wkview--content-config-applied)
+        ;; Fixing config and retrying succeeds and sets the flag.
+        (setq wkview-user-scripts '("window.__ok = true;"))
+        (wkview-reload-content-config)
+        (should wkview--content-config-applied)
+        (should-not pushed-rules)))))
+
+(ert-deftest wkview-test-reload-content-config-and-rules-events ()
   (wkview-test--with-mock-env
     (let ((pushed-scripts nil)
           (pushed-styles nil)
@@ -307,18 +449,25 @@
                  (lambda (c) (setq pushed-styles c) t))
                 ((symbol-function 'wkview--set-content-rules)
                  (lambda (r) (setq pushed-rules r) t)))
-        (wkview-reload-content-config)
+        (let ((msgs (wkview-test--capture-messages
+                     (lambda ()
+                       (call-interactively #'wkview-reload-content-config)))))
+          (should (equal msgs
+                         '("wkview: reloaded content config (1 script(s), 1 stylesheet(s), rules compiling...)"))))
         (should (equal pushed-scripts '(("console.log(1);" document-end t))))
         (should (equal pushed-styles '("body { color: black; }")))
         (should (equal pushed-rules wkview-content-block-rules)))
-      ;; Rules compile error event drain
-      (let ((events '((rules "Invalid JSON rule"))))
+      ;; Rules compile success and error event drains
+      (let ((events '((rules t nil)
+                      (rules nil "Invalid JSON rule"))))
         (cl-letf (((symbol-function 'wkview--drain-events)
                    (lambda () (prog1 events (setq events nil)))))
           (let ((msgs (wkview-test--capture-messages
                        (lambda ()
                          (wkview--event-filter nil "rules 0\n")))))
-            (should (equal msgs '("wkview: content rules error: Invalid JSON rule")))))))))
+            (should (equal msgs
+                           '("wkview: content rules active"
+                             "wkview: content rules error: Invalid JSON rule")))))))))
 
 (provide 'wkview-test)
 ;;; wkview-test.el ends here

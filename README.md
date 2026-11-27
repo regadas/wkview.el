@@ -91,7 +91,7 @@ Global content configuration applies to all new and existing `wkview` sessions:
 - `wkview-user-stylesheets` — list of CSS strings or `.css` file paths injected safely at document start.
 - `wkview-content-block-rules` — WebKit Content Blocker JSON rules as a file path, raw JSON string, rule vector, or list of files/JSON arrays merged into one rule list.
 
-Configuration is applied automatically on module load if any of the three variables is non-nil; call `M-x wkview-reload-content-config` to re-apply changes live.
+Configuration is applied automatically on module load if any of the three variables is non-nil; call `M-x wkview-reload-content-config` to re-apply changes live. Reloaded user scripts and stylesheets take effect on the next navigation or page reload.
 
 ## License
 

@@ -183,19 +183,40 @@ Call `wkview-reload-content-config' after changing this variable."
         (user-error "wkview: failed to compile module (exit %s); see *wkview-compile*"
                     status)))))
 
-(defun wkview--sync-download-dir ()
-  "Push `wkview-download-directory' to the native module."
+(defun wkview--expand-local-file-name (path)
+  "Expand PATH as a local file name without TRAMP or remote `default-directory'."
+  (let* ((base (if (and default-directory (file-remote-p default-directory))
+                   (let ((file-name-handler-alist nil))
+                     (expand-file-name "~/"))
+                 default-directory))
+         (file-name-handler-alist nil)
+         (default-directory (or base (expand-file-name "~/"))))
+    (expand-file-name path)))
+
+(defun wkview--sync-download-dir-value (dir)
+  "Push DIR to the native module if loaded."
   (when (and (featurep 'wkview-module)
              (fboundp 'wkview--set-download-dir))
     (wkview--set-download-dir
-     (when (and (stringp wkview-download-directory)
-                (not (string-empty-p wkview-download-directory)))
-       (expand-file-name wkview-download-directory)))))
+     (when (and (stringp dir)
+                (not (string-empty-p dir)))
+       (wkview--expand-local-file-name dir)))))
+
+(defun wkview--sync-download-dir ()
+  "Push `wkview-download-directory' to the native module."
+  (wkview--sync-download-dir-value wkview-download-directory))
+
+(defun wkview--on-download-dir-change (_symbol newval operation where)
+  "Sync `wkview-download-directory' to the native module when set."
+  (when (and (eq operation 'set) (null where))
+    (wkview--sync-download-dir-value newval)))
+
+(add-variable-watcher 'wkview-download-directory #'wkview--on-download-dir-change)
 
 (defun wkview--read-file-string (path)
-  "Read UTF-8 contents of file at PATH or signal `user-error'."
-  (let ((expanded (expand-file-name path)))
-    (unless (file-readable-p expanded)
+  "Read UTF-8 contents of regular file at PATH or signal `user-error'."
+  (let ((expanded (wkview--expand-local-file-name path)))
+    (unless (and (file-regular-p expanded) (file-readable-p expanded))
       (user-error "wkview: cannot read file %s" expanded))
     (with-temp-buffer
       (insert-file-contents expanded)
@@ -208,9 +229,9 @@ Call `wkview-reload-content-config' after changing this variable."
      (cond
       ((stringp item)
        (let* ((single-line (not (string-match-p "\n" item)))
-              (expanded (and single-line (expand-file-name item)))
+              (expanded (and single-line (wkview--expand-local-file-name item)))
               (source (cond
-                       ((and single-line (file-readable-p expanded))
+                       ((and single-line (file-regular-p expanded) (file-readable-p expanded))
                         (wkview--read-file-string expanded))
                        ((and single-line (string-match-p "\\.js\\'" item))
                         (user-error "wkview: cannot read script file %s" expanded))
@@ -239,11 +260,11 @@ Call `wkview-reload-content-config' after changing this variable."
      (unless (stringp item)
        (user-error "wkview: invalid stylesheet entry %S" item))
      (let* ((single-line (not (string-match-p "\n" item)))
-            (expanded (and single-line (expand-file-name item))))
+            (expanded (and single-line (wkview--expand-local-file-name item))))
        (cond
         ((and single-line (string-match-p "\\.css\\'" item))
          (wkview--read-file-string expanded))
-        ((and single-line (file-readable-p expanded))
+        ((and single-line (file-regular-p expanded) (file-readable-p expanded))
          (wkview--read-file-string expanded))
         (t item))))
    sheets))
@@ -282,11 +303,17 @@ Call `wkview-reload-content-config' after changing this variable."
    ((stringp rules)
     (let ((trimmed (string-trim rules)))
       (cond
-       ((string-empty-p trimmed) nil)
+       ((or (string-empty-p trimmed)
+            (string-match-p "\\`\\[[[:space:]]*\\]\\'" trimmed))
+        nil)
        ((string-prefix-p "[" trimmed) trimmed)
        (t
-        (let ((content (string-trim (wkview--read-file-string trimmed))))
-          (unless (string-empty-p content) content))))))
+        (let ((content (string-trim
+                        (wkview--read-file-string
+                         (wkview--expand-local-file-name trimmed)))))
+          (unless (or (string-empty-p content)
+                      (string-match-p "\\`\\[[[:space:]]*\\]\\'" content))
+            content))))))
    ((vectorp rules)
     (when (> (length rules) 0)
       (json-serialize rules :null-object :null :false-object :false)))
@@ -307,18 +334,19 @@ Call `wkview-reload-content-config' after changing this variable."
     (wkview--set-user-scripts scripts)
     (wkview--set-user-stylesheets styles)
     (wkview--set-content-rules rules)
+    (setq wkview--content-config-applied t)
     (list (length scripts) (length styles) (and rules t))))
 
 ;;;###autoload
 (defun wkview-reload-content-config ()
   "Reload user scripts, custom stylesheets, and content blocking rules."
   (interactive)
-  (setq wkview--content-config-applied t)
-  (wkview--ensure-module)
+  (let ((wkview--content-config-applied t))
+    (wkview--ensure-module))
   (pcase-let ((`(,nscripts ,nstyles ,has-rules) (wkview--apply-content-config)))
     (when (called-interactively-p 'interactive)
       (message "wkview: reloaded content config (%d script(s), %d stylesheet(s), rules %s)"
-               nscripts nstyles (if has-rules "active" "cleared")))))
+               nscripts nstyles (if has-rules "compiling..." "cleared")))))
 
 (defun wkview--ensure-module ()
   "Load `wkview-module.dylib' and initialize event notifications."
@@ -345,7 +373,6 @@ Call `wkview-reload-content-config' after changing this variable."
              (or wkview-user-scripts
                  wkview-user-stylesheets
                  wkview-content-block-rules))
-    (setq wkview--content-config-applied t)
     (wkview--apply-content-config)))
 
 (defun wkview--ensure-event-pipe ()
@@ -487,8 +514,10 @@ BUFFER, avoiding flicker on splits."
          ('failed
           (message "wkview: download failed (%s): %s"
                    name (or err "unknown error"))))))
-    (`(rules ,err)
-     (message "wkview: content rules error: %s" (or err "unknown error")))))
+    (`(rules ,ok ,err)
+     (if ok
+         (message "wkview: content rules active")
+       (message "wkview: content rules error: %s" (or err "unknown error"))))))
 
 (defun wkview--drain-pending-events ()
   "Drain and dispatch all queued native events."
@@ -524,11 +553,16 @@ BUFFER, avoiding flicker on splits."
 (defun wkview--event-filter (_proc chunk)
   "Accumulate lines from the native notification pipe and dispatch them."
   (setq wkview--event-pending (concat wkview--event-pending chunk))
-  (let ((lines (split-string wkview--event-pending "\n")))
+  (let* ((lines (split-string wkview--event-pending "\n"))
+         (complete (butlast lines)))
     (setq wkview--event-pending (car (last lines)))
-    (dolist (line (butlast lines))
+    (dolist (line complete)
       (unless (string-empty-p line)
-        (wkview--handle-event-line line)))))
+        (wkview--handle-event-line line)))
+    (when (and complete
+               (featurep 'wkview-module)
+               (fboundp 'wkview--drain-events))
+      (wkview--drain-pending-events))))
 
 (defun wkview--on-kill-buffer ()
   "Destroy the native WKWebView session when its Emacs buffer is killed."
@@ -743,15 +777,6 @@ Empty input clears the active search highlight."
     (setq wkview--url norm)
     (wkview--load-url sid norm)))
 
-;;;###autoload
-(defun wkview-new-session (url)
-  "Open URL in a brand-new `wkview-mode' buffer in the current window."
-  (interactive
-   (progn
-     (require 'browse-url)
-     (list (car (browse-url-interactive-arg "wkview new URL: ")))))
-  (wkview-browse-url url t))
-
 (defvar wkview-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "i") #'wkview-focus)
@@ -862,18 +887,43 @@ Any other non-nil value creates a new buffer."
                  ((not new-session)
                   (wkview--latest-buffer profile))))
          (buf (or reuse (generate-new-buffer (format "*wkview: %s*" norm)))))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'wkview-mode)
-        (wkview-mode))
-      (unless wkview--session-id
-        (let ((sid (wkview--create profile)))
-          (setq wkview--session-id sid
-                wkview--profile profile
-                wkview--inspectable (and wkview-inspectable t))
-          (wkview--set-inspectable sid wkview--inspectable)
-          (puthash sid buf wkview--sessions)))
-      (setq wkview--url norm)
-      (wkview--load-url wkview--session-id norm))
+    (unwind-protect
+        (with-current-buffer buf
+          (unless (derived-mode-p 'wkview-mode)
+            (wkview-mode))
+          (unless wkview--session-id
+            (let ((sid (wkview--create profile)))
+              (setq wkview--session-id sid
+                    wkview--profile (if (stringp profile)
+                                        (copy-sequence profile)
+                                      profile)
+                    wkview--inspectable (and wkview-inspectable
+                                             (wkview--set-inspectable sid t)
+                                             t))
+              (puthash sid buf wkview--sessions)))
+          (setq wkview--url norm)
+          (wkview--load-url wkview--session-id norm))
+      (when (and (not reuse)
+                 (buffer-live-p buf)
+                 (not (buffer-local-value 'wkview--session-id buf)))
+        (kill-buffer buf)))
+    buf))
+
+;;;###autoload
+(defun wkview-new-session (url)
+  "Open URL in a brand-new `wkview-mode' buffer in the current window.
+When called from a `wkview-mode' buffer, inherit its cookie profile;
+otherwise use `wkview-default-profile'."
+  (interactive
+   (progn
+     (require 'browse-url)
+     (list (car (browse-url-interactive-arg "wkview new URL: ")))))
+  (let* ((profile (if (derived-mode-p 'wkview-mode)
+                      wkview--profile
+                    wkview-default-profile))
+         (buf (wkview--open-buffer url t profile)))
+    (switch-to-buffer buf)
+    (wkview--sync-all)
     buf))
 
 ;;;###autoload

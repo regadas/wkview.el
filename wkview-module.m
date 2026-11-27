@@ -8,6 +8,7 @@
 #import <fcntl.h>
 #import <math.h>
 #import <string.h>
+#include <sys/stat.h>
 #import <unistd.h>
 
 int plugin_is_GPL_compatible;
@@ -33,6 +34,7 @@ int plugin_is_GPL_compatible;
 @property (nonatomic, assign) NSTimeInterval lastCrashReload;
 @property (nonatomic, strong) NSMutableSet *activeDownloads;
 @property (nonatomic, strong) NSMapTable *downloadPaths;
+@property (nonatomic, copy) NSString *pendingURL;
 - (void)cancelActiveDownloads;
 @end
 
@@ -45,6 +47,7 @@ static NSMutableArray<WKUserScript *> *g_userScripts = nil;
 static NSMutableArray<WKUserScript *> *g_userStyleScripts = nil;
 static WKContentRuleList *g_contentRuleList = nil;
 static uint64_t g_contentRulesGeneration = 0;
+static BOOL g_compilingContentRules = NO;
 static NSString *g_downloadDir = nil;
 static id g_eventMonitor = nil;
 static int64_t g_nextSessionId = 1;
@@ -108,6 +111,28 @@ static void apply_content_config_to_all_sessions(void) {
     }
 }
 
+static BOOL load_url_into_session(WKViewSession *session, NSString *urlStr) {
+    if (!session || session.destroyed || !urlStr) return NO;
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return NO;
+    if (url.isFileURL) {
+        [session.webView loadFileURL:url allowingReadAccessToURL:[url URLByDeletingLastPathComponent]];
+    } else {
+        [session.webView loadRequest:[NSURLRequest requestWithURL:url]];
+    }
+    return YES;
+}
+
+static void flush_pending_urls(void) {
+    for (WKViewSession *s in [g_sessions allValues]) {
+        if (!s.destroyed && s.pendingURL) {
+            NSString *urlStr = s.pendingURL;
+            s.pendingURL = nil;
+            load_url_into_session(s, urlStr);
+        }
+    }
+}
+
 static void enqueue_event(NSDictionary *event) {
     ensure_globals();
     @synchronized(g_pendingEvents) {
@@ -139,11 +164,17 @@ static NSString *sanitize_download_filename(NSString *suggested) {
         }
     }
     name = [name stringByReplacingOccurrencesOfString:@":" withString:@"_"];
-    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    while ([name hasPrefix:@"."]) {
-        name = [name substringFromIndex:1];
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    name = [name stringByTrimmingCharactersInSet:ws];
+    while (name.length > 0) {
+        unichar c = [name characterAtIndex:0];
+        if (c == '.' || [ws characterIsMember:c]) {
+            name = [name substringFromIndex:1];
+        } else {
+            break;
+        }
     }
-    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    name = [name stringByTrimmingCharactersInSet:ws];
     if (name.length == 0 || [name isEqualToString:@"."] || [name isEqualToString:@".."]) {
         return @"download";
     }
@@ -179,8 +210,11 @@ static NSString *reserve_unique_download_path(NSString *dir, NSString *suggested
             if (![parent isEqualToString:stdDir]) {
                 continue;
             }
-            if (![fm fileExistsAtPath:path] && ![g_reservedDownloadPaths containsObject:path]) {
-                [g_reservedDownloadPaths addObject:path];
+            NSString *key = [path lowercaseString];
+            struct stat st;
+            if (lstat(path.fileSystemRepresentation, &st) != 0 &&
+                ![g_reservedDownloadPaths containsObject:key]) {
+                [g_reservedDownloadPaths addObject:key];
                 return path;
             }
         }
@@ -189,7 +223,7 @@ static NSString *reserve_unique_download_path(NSString *dir, NSString *suggested
             ? [NSString stringWithFormat:@"%@-%@.%@", stem, uid, ext]
             : [NSString stringWithFormat:@"%@-%@", stem, uid];
         NSString *path = [stdDir stringByAppendingPathComponent:fallback];
-        [g_reservedDownloadPaths addObject:path];
+        [g_reservedDownloadPaths addObject:[path lowercaseString]];
         return path;
     }
 }
@@ -197,8 +231,29 @@ static NSString *reserve_unique_download_path(NSString *dir, NSString *suggested
 static void release_reserved_download_path(NSString *path) {
     if (!path || !g_reservedDownloadPaths) return;
     @synchronized(g_reservedDownloadPaths) {
-        [g_reservedDownloadPaths removeObject:path];
+        [g_reservedDownloadPaths removeObject:[path lowercaseString]];
     }
+}
+
+static BOOL response_has_attachment_disposition(NSURLResponse *response) {
+    if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+        return NO;
+    }
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+    NSString *header = [http valueForHTTPHeaderField:@"Content-Disposition"];
+    if (!header) return NO;
+    NSString *trimmed = [header stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    static NSString *const kPrefix = @"attachment";
+    if (trimmed.length < kPrefix.length) return NO;
+    NSRange prefixRange = NSMakeRange(0, kPrefix.length);
+    if ([trimmed compare:kPrefix options:NSCaseInsensitiveSearch range:prefixRange] != NSOrderedSame) {
+        return NO;
+    }
+    if (trimmed.length == kPrefix.length) return YES;
+    unichar next = [trimmed characterAtIndex:kPrefix.length];
+    return (next == ';' ||
+            [[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:next]);
 }
 
 static BOOL view_is_in_session(NSResponder *responder, WKViewSession *session) {
@@ -502,7 +557,8 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
 decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     (void)webView;
-    if (!navigationResponse.canShowMIMEType) {
+    if (!navigationResponse.canShowMIMEType ||
+        response_has_attachment_disposition(navigationResponse.response)) {
         if (@available(macOS 11.3, *)) {
             decisionHandler(WKNavigationResponsePolicyDownload);
             return;
@@ -622,7 +678,9 @@ static NSString *copy_emacs_string(emacs_env *env, emacs_value val) {
     if (!buf) return nil;
     NSString *result = nil;
     if (env->copy_string_contents(env, val, buf, &size)) {
-        result = [NSString stringWithUTF8String:buf];
+        result = [[NSString alloc] initWithBytes:buf
+                                          length:(NSUInteger)(size - 1)
+                                        encoding:NSUTF8StringEncoding];
     }
     free(buf);
     return result;
@@ -649,7 +707,7 @@ static NSUUID *uuid_for_profile_name(NSString *name) {
     CC_SHA256(utf8.bytes, (CC_LONG)utf8.length, digest);
     uuid_t bytes;
     memcpy(bytes, digest, sizeof(bytes));
-    bytes[6] = (unsigned char)((bytes[6] & 0x0F) | 0x50); // RFC-4122 version 5
+    bytes[6] = (unsigned char)((bytes[6] & 0x0F) | 0x50); // deterministic UUID derived from SHA-256
     bytes[8] = (unsigned char)((bytes[8] & 0x3F) | 0x80); // RFC-4122 variant
     return [[NSUUID alloc] initWithUUIDBytes:bytes];
 }
@@ -760,6 +818,7 @@ static emacs_value F_destroy(emacs_env *env, ptrdiff_t nargs, emacs_value *args,
         WKViewSession *session = session_for_arg(env, args[0]);
         if (!session) return env->intern(env, "nil");
         session.destroyed = YES;
+        session.pendingURL = nil;
         blur_session(session);
         [session cancelActiveDownloads];
         [session stopObserving];
@@ -779,14 +838,13 @@ static emacs_value F_load_url(emacs_env *env, ptrdiff_t nargs, emacs_value *args
         WKViewSession *session = session_for_arg(env, args[0]);
         NSString *urlStr = copy_emacs_string(env, args[1]);
         if (!session || !urlStr) return env->intern(env, "nil");
-        NSURL *url = [NSURL URLWithString:urlStr];
-        if (!url) return env->intern(env, "nil");
-        if (url.isFileURL) {
-            [session.webView loadFileURL:url allowingReadAccessToURL:[url URLByDeletingLastPathComponent]];
-        } else {
-            [session.webView loadRequest:[NSURLRequest requestWithURL:url]];
+        if (![NSURL URLWithString:urlStr]) return env->intern(env, "nil");
+        if (g_compilingContentRules) {
+            session.pendingURL = urlStr;
+            return env->intern(env, "t");
         }
-        return env->intern(env, "t");
+        session.pendingURL = nil;
+        return env->intern(env, load_url_into_session(session, urlStr) ? "t" : "nil");
     }
 }
 
@@ -958,6 +1016,18 @@ static emacs_value F_set_inspectable(emacs_env *env, ptrdiff_t nargs, emacs_valu
     }
 }
 
+static void clear_find_selection(WKViewSession *session) {
+    NSString *js = @"window.getSelection && window.getSelection().removeAllRanges();";
+    if (@available(macOS 11.0, *)) {
+        [session.webView evaluateJavaScript:js
+                                    inFrame:nil
+                             inContentWorld:[WKContentWorld defaultClientWorld]
+                          completionHandler:nil];
+    } else {
+        [session.webView evaluateJavaScript:js completionHandler:nil];
+    }
+}
+
 static emacs_value F_find(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
     (void)data;
     @autoreleasepool {
@@ -975,8 +1045,7 @@ static emacs_value F_find(emacs_env *env, ptrdiff_t nargs, emacs_value *args, vo
         }
 
         if (query.length == 0) {
-            [session.webView evaluateJavaScript:@"window.getSelection && window.getSelection().removeAllRanges();"
-                              completionHandler:nil];
+            clear_find_selection(session);
             return env->intern(env, "t");
         }
 
@@ -1011,8 +1080,7 @@ static emacs_value F_find_clear(emacs_env *env, ptrdiff_t nargs, emacs_value *ar
     @autoreleasepool {
         WKViewSession *session = session_for_arg(env, args[0]);
         if (!session) return env->intern(env, "nil");
-        [session.webView evaluateJavaScript:@"window.getSelection && window.getSelection().removeAllRanges();"
-                          completionHandler:nil];
+        clear_find_selection(session);
         return env->intern(env, "t");
     }
 }
@@ -1150,7 +1218,6 @@ static emacs_value F_set_content_rules(emacs_env *env, ptrdiff_t nargs, emacs_va
     (void)nargs; (void)data;
     @autoreleasepool {
         ensure_globals();
-        uint64_t gen = ++g_contentRulesGeneration;
         NSString *json = nil;
         if (env->is_not_nil(env, args[0])) {
             json = copy_emacs_string(env, args[0]);
@@ -1158,23 +1225,30 @@ static emacs_value F_set_content_rules(emacs_env *env, ptrdiff_t nargs, emacs_va
                 return env->intern(env, "nil");
             }
         }
+        uint64_t gen = ++g_contentRulesGeneration;
         if (!json || json.length == 0) {
+            g_compilingContentRules = NO;
             g_contentRuleList = nil;
             apply_content_config_to_all_sessions();
+            flush_pending_urls();
             [[WKContentRuleListStore defaultStore]
                 removeContentRuleListForIdentifier:@"wkview-rules"
-                                 completionHandler:nil];
+                                 completionHandler:^(NSError *error) { (void)error; }];
             return env->intern(env, "t");
         }
+        g_compilingContentRules = YES;
         [[WKContentRuleListStore defaultStore]
             compileContentRuleListForIdentifier:@"wkview-rules"
                          encodedContentRuleList:json
                               completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
             if (gen != g_contentRulesGeneration) return;
+            g_compilingContentRules = NO;
             if (error || !ruleList) {
                 NSString *msg = error.localizedDescription ?: @"Failed to compile content rules";
+                flush_pending_urls();
                 enqueue_event(@{
                     @"kind": @"rules",
+                    @"ok": @NO,
                     @"error": msg,
                 });
                 notify_emacs("rules", 0);
@@ -1182,6 +1256,12 @@ static emacs_value F_set_content_rules(emacs_env *env, ptrdiff_t nargs, emacs_va
             }
             g_contentRuleList = ruleList;
             apply_content_config_to_all_sessions();
+            flush_pending_urls();
+            enqueue_event(@{
+                @"kind": @"rules",
+                @"ok": @YES,
+            });
+            notify_emacs("rules", 0);
         }];
         return env->intern(env, "t");
     }
@@ -1231,12 +1311,14 @@ static emacs_value F_drain_events(emacs_env *env, ptrdiff_t nargs, emacs_value *
                 };
                 entry = env->funcall(env, Qlist, 5, items);
             } else if ([kind isEqualToString:@"rules"]) {
-                NSString *err = ev[@"error"] ?: @"Failed to compile content rules";
-                emacs_value items[2] = {
+                BOOL ok = [ev[@"ok"] boolValue];
+                NSString *err = ev[@"error"];
+                emacs_value items[3] = {
                     env->intern(env, "rules"),
-                    make_emacs_string(env, err),
+                    env->intern(env, ok ? "t" : "nil"),
+                    (!ok && err) ? make_emacs_string(env, err) : env->intern(env, "nil"),
                 };
-                entry = env->funcall(env, Qlist, 2, items);
+                entry = env->funcall(env, Qlist, 3, items);
             } else {
                 continue;
             }
